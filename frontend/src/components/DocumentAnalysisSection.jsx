@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -96,6 +96,12 @@ export default function DocumentAnalysisSection({
     () => providers.find((p) => p.id === selectedProvider) || null,
     [providers, selectedProvider]
   );
+
+  useEffect(() => {
+    if (activeProvider?.configured) {
+      setError((prev) => (prev?.errorType === 'not_configured' ? null : prev));
+    }
+  }, [activeProvider]);
 
   const needsConfig = activeProvider && !activeProvider.configured;
   const analysis = result?.analysis || null;
@@ -237,9 +243,21 @@ export default function DocumentAnalysisSection({
                 {error.errorType === 'unreadable_document' && 'Document Unreadable or Too Short'}
                 {error.errorType === 'invalid_json' && 'AI Returned an Invalid Response'}
                 {error.errorType === 'not_configured' && 'AI Provider Not Configured'}
-                {!['unreadable_document', 'invalid_json', 'not_configured'].includes(
-                  error.errorType
-                ) && 'Analysis Error'}
+                {error.errorType === 'invalid_api_key' && 'Gemini API Key Rejected'}
+                {error.errorType === 'quota_exceeded' && 'AI Quota / Rate Limit Exceeded'}
+                {error.errorType === 'service_unavailable' && 'Gemini Temporarily Unavailable'}
+                {error.errorType === 'timeout' && 'AI Request Timed Out'}
+                {error.errorType === 'model_not_found' && 'Configured AI Model Unavailable'}
+                {![
+                  'unreadable_document',
+                  'invalid_json',
+                  'not_configured',
+                  'invalid_api_key',
+                  'quota_exceeded',
+                  'service_unavailable',
+                  'timeout',
+                  'model_not_found',
+                ].includes(error.errorType) && 'Analysis Error'}
               </div>
               <div>{error.message}</div>
             </div>

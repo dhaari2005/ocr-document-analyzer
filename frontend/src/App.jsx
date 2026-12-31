@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, Database, FileSearch, ShieldCheck } from 'lucide-react';
+import { AlertCircle, Database, FileSearch, FolderOpen, ShieldCheck } from 'lucide-react';
 import {
   fetchAiProviders,
   fetchDatasetSummary,
   fetchHealth,
+  fetchLibraryDocumentsApi,
   processWithAiApi,
 } from './services/api.js';
 import StepIndicator from './components/StepIndicator.jsx';
 import OcrTextCleaner from './components/OcrTextCleaner.jsx';
 import DocumentAnalysisSection from './components/DocumentAnalysisSection.jsx';
+import MultiDocUploadSection from './components/MultiDocUploadSection.jsx';
+import DocLibrarySection from './components/DocLibrarySection.jsx';
 
 export default function App() {
   const [hasRawText, setHasRawText] = useState(false);
@@ -25,6 +28,56 @@ export default function App() {
   const [aiResult, setAiResult] = useState(null);
   const [aiError, setAiError] = useState(null);
   const [resultTab, setResultTab] = useState('cleaned'); // 'cleaned' | 'extracted' | 'split' | 'original' | 'preview'
+  const [autoPdfResult, setAutoPdfResult] = useState(null);
+
+  // Additive: Doc Library state & view navigation ('analyzer' | 'library')
+  const [activeView, setActiveView] = useState('analyzer');
+  const [libraryDocs, setLibraryDocs] = useState([]);
+  const [isLoadingLibrary, setIsLoadingLibrary] = useState(false);
+  const [libraryError, setLibraryError] = useState(null);
+  const [lastLibraryBatch, setLastLibraryBatch] = useState(null);
+
+  const loadLibrary = useCallback(async () => {
+    setIsLoadingLibrary(true);
+    setLibraryError(null);
+    try {
+      const data = await fetchLibraryDocumentsApi();
+      setLibraryDocs(Array.isArray(data?.documents) ? data.documents : []);
+    } catch (err) {
+      setLibraryError(err.message || 'Failed to load Doc Library.');
+    } finally {
+      setIsLoadingLibrary(false);
+    }
+  }, []);
+
+  const handleLibrarySaved = useCallback(
+    async (pdfResult) => {
+      if (!pdfResult || pdfResult.upload_type !== 'pdf') return;
+      const savedDocs = Array.isArray(pdfResult.library_documents)
+        ? pdfResult.library_documents
+        : [];
+      const failedCount = Number(pdfResult.library_failed_count || 0);
+      const batchInfo = {
+        originalFilename: pdfResult.filename,
+        detectedDocumentCount: Number(
+          pdfResult.detected_document_count || pdfResult.documents?.length || 1
+        ),
+        savedCount: Number(pdfResult.library_saved_count || savedDocs.length),
+        failedCount,
+        savedIds: savedDocs.map((d) => d.id),
+        errors: Array.isArray(pdfResult.library_errors) ? pdfResult.library_errors : [],
+      };
+      setLastLibraryBatch(batchInfo);
+      await loadLibrary();
+
+      // Only auto-navigate to Doc Library when ALL generated PDFs were saved successfully
+      if (pdfResult.library_all_saved) {
+        setActiveView('library');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [loadLibrary]
+  );
 
   const loadBackendStatus = useCallback(async () => {
     try {
@@ -48,9 +101,18 @@ export default function App() {
     }
   }, []);
 
+  // Clear any stale "not_configured" error once the selected provider reports configured: true
+  useEffect(() => {
+    const activeMeta = providers.find((p) => p.id === selectedProvider);
+    if (activeMeta?.configured) {
+      setAiError((prev) => (prev?.errorType === 'not_configured' ? null : prev));
+    }
+  }, [providers, selectedProvider]);
+
   useEffect(() => {
     loadBackendStatus();
-  }, [loadBackendStatus]);
+    loadLibrary();
+  }, [loadBackendStatus, loadLibrary]);
 
   const handleCleanedTextChange = useCallback((text) => {
     setCleanedText(text);
@@ -58,11 +120,12 @@ export default function App() {
     setAiError(null);
   }, []);
 
-  const handleRunAi = useCallback(async () => {
+  const handleRunAi = useCallback(async (overrideText) => {
     setAiError(null);
     setAiResult(null);
 
-    if (!cleanedText || !cleanedText.trim()) {
+    const textToProcess = typeof overrideText === 'string' ? overrideText : cleanedText;
+    if (!textToProcess || !textToProcess.trim()) {
       setAiError({
         errorType: 'empty_input',
         message: 'Clean the OCR text first before running AI Processing.',
@@ -75,7 +138,7 @@ export default function App() {
     setResultTab('extracted');
     setIsGeneratingAi(true);
     try {
-      const result = await processWithAiApi(cleanedText, selectedProvider);
+      const result = await processWithAiApi(textToProcess, selectedProvider);
       setAiResult(result);
       setResultTab('extracted');
       setBackendStatus('online');
@@ -113,6 +176,32 @@ export default function App() {
         </div>
 
         <div className="header-controls">
+          <div className="segmented" role="tablist" aria-label="Application view">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'analyzer'}
+              className={activeView === 'analyzer' ? 'active' : ''}
+              onClick={() => setActiveView('analyzer')}
+            >
+              Analyzer
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'library'}
+              className={activeView === 'library' ? 'active' : ''}
+              onClick={() => {
+                setActiveView('library');
+                loadLibrary();
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <FolderOpen size={13} />
+                Doc Library ({libraryDocs.length})
+              </span>
+            </button>
+          </div>
           {datasetInfo && (
             <div className="status-pill" title={datasetInfo.path}>
               <Database size={13} />
@@ -138,58 +227,87 @@ export default function App() {
         </span>
       </div>
 
-      <StepIndicator
-        hasRawText={hasRawText}
-        hasCleanedText={cleanedText.trim().length > 0}
-        isCleaning={isCleaning}
-        isGeneratingAi={isGeneratingAi}
-        hasReadableOutput={Boolean(aiResult?.readable_text || aiResult?.document_recommendation)}
-      />
-
-      {backendStatus === 'offline' && (
-        <div className="alert alert-warning" role="alert">
-          <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
-          <div className="alert-content">
-            <div className="alert-title">Backend server is not reachable</div>
-            <div>
-              Start the Flask API (<code>python app.py</code> inside <code>backend/</code>) and
-              click Retry.
-            </div>
-          </div>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={loadBackendStatus}>
-            Retry
-          </button>
-        </div>
+      {activeView === 'library' && (
+        <DocLibrarySection
+          documents={libraryDocs}
+          isLoading={isLoadingLibrary}
+          error={libraryError}
+          lastBatchInfo={lastLibraryBatch}
+          onRefresh={loadLibrary}
+          onBackToAnalyzer={() => setActiveView('analyzer')}
+          onDocumentDeleted={(id) =>
+            setLibraryDocs((prev) => prev.filter((item) => item.id !== id))
+          }
+        />
       )}
 
-      <OcrTextCleaner
-        onRawTextChange={(text) => {
-          setRawText(text);
-          setHasRawText(text.trim().length > 0);
-        }}
-        onCleanedText={handleCleanedTextChange}
-        onCleaningStateChange={setIsCleaning}
-        onBackendOnline={() => setBackendStatus('online')}
-        providers={providers}
-        selectedProvider={selectedProvider}
-        onProviderChange={handleProviderChange}
-        onRefreshProviders={loadBackendStatus}
-        aiResult={aiResult}
-        aiError={aiError}
-        isGeneratingAi={isGeneratingAi}
-        onRunAi={handleRunAi}
-        resultTab={resultTab}
-        onResultTabChange={setResultTab}
-      />
+      <div style={{ display: activeView === 'analyzer' ? 'block' : 'none' }}>
+        <StepIndicator
+          hasRawText={hasRawText}
+          hasCleanedText={cleanedText.trim().length > 0}
+          isCleaning={isCleaning}
+          isGeneratingAi={isGeneratingAi}
+          hasReadableOutput={Boolean(aiResult?.readable_text || aiResult?.document_recommendation)}
+        />
 
-      {/* Additive feature: AI Document Understanding & Supporting Document Recommendations */}
-      <DocumentAnalysisSection
-        rawText={rawText}
-        cleanedText={cleanedText}
-        providers={providers}
-        selectedProvider={selectedProvider}
-        onProviderChange={handleProviderChange}
-      />
+        {backendStatus === 'offline' && (
+          <div className="alert alert-warning" role="alert">
+            <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+            <div className="alert-content">
+              <div className="alert-title">Backend server is not reachable</div>
+              <div>
+                Start the Flask API (<code>python app.py</code> inside <code>backend/</code>) and
+                click Retry.
+              </div>
+            </div>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={loadBackendStatus}>
+              Retry
+            </button>
+          </div>
+        )}
+
+        <OcrTextCleaner
+          onRawTextChange={(text) => {
+            setRawText(text);
+            setHasRawText(text.trim().length > 0);
+          }}
+          onCleanedText={handleCleanedTextChange}
+          onCleaningStateChange={setIsCleaning}
+          onBackendOnline={() => setBackendStatus('online')}
+          providers={providers}
+          selectedProvider={selectedProvider}
+          onProviderChange={handleProviderChange}
+          onRefreshProviders={loadBackendStatus}
+          aiResult={aiResult}
+          aiError={aiError}
+          isGeneratingAi={isGeneratingAi}
+          onRunAi={handleRunAi}
+          resultTab={resultTab}
+          onResultTabChange={setResultTab}
+          onPdfAnalysisResult={(info) => {
+            setAutoPdfResult(info);
+            if (info) handleLibrarySaved(info);
+          }}
+        />
+
+        {/* Additive feature: AI Document Understanding & Supporting Document Recommendations */}
+        <DocumentAnalysisSection
+          rawText={rawText}
+          cleanedText={cleanedText}
+          providers={providers}
+          selectedProvider={selectedProvider}
+          onProviderChange={handleProviderChange}
+        />
+
+        {/* Additive feature: Multi-Document PDF & Image Upload with Auto Boundary Detection */}
+        <MultiDocUploadSection
+          providers={providers}
+          selectedProvider={selectedProvider}
+          onProviderChange={handleProviderChange}
+          externalResult={autoPdfResult}
+          onLibrarySaved={handleLibrarySaved}
+        />
+      </div>
     </div>
   );
 }

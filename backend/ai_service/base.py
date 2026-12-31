@@ -167,6 +167,20 @@ class AIProvider(ABC):
             build_extraction_with_classification_prompt(cleaned_text),
         )
 
+    def extract_text_from_image(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/png",
+        page_label: str = "",
+    ) -> tuple[str, str | None]:
+        """Optional vision OCR capability for scanned PDF pages and uploaded images."""
+        raise AIProviderError(
+            f"{self.display_name} does not support direct image OCR.",
+            status_code=400,
+            provider=self.name,
+            error_type="ocr_not_supported",
+        )
+
     def metadata(self) -> dict[str, Any]:
         configured, status = self.is_configured()
         return {

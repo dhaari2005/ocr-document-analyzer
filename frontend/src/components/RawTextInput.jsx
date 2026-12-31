@@ -9,7 +9,11 @@ import {
   ChevronDown,
   ChevronUp,
   BookOpen,
+  FileUp,
+  Lock,
+  AlertTriangle,
 } from 'lucide-react';
+import { analyzePdfApi } from '../services/api.js';
 
 export default function RawTextInput({
   rawText,
@@ -21,9 +25,20 @@ export default function RawTextInput({
   onLoadGiftSample,
   onClear,
   isCleaning,
+  selectedProvider,
+  apiBaseUrl = '',
+  onPdfExtracted,
+  pdfInfo = null,
 }) {
   const [showOptions, setShowOptions] = useState(false);
   const fileInputRef = useRef(null);
+  const pdfInputRef = useRef(null);
+
+  const [isExtractingPdf, setIsExtractingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState(null);
+  const [pendingPdfFile, setPendingPdfFile] = useState(null);
+  const [pdfPassword, setPdfPassword] = useState('');
+  const [needsPassword, setNeedsPassword] = useState(false);
 
   const handleFileUpload = (event) => {
     const file = event.target.files?.[0];
@@ -31,11 +46,89 @@ export default function RawTextInput({
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
+        setPdfError(null);
+        setNeedsPassword(false);
+        setPendingPdfFile(null);
+        setPdfPassword('');
+        onPdfExtracted?.(null);
         onRawTextChange(reader.result);
       }
     };
     reader.readAsText(file);
     event.target.value = '';
+  };
+
+  const runPdfExtraction = async (file, passwordValue = '') => {
+    if (!file) return;
+    setPdfError(null);
+    setIsExtractingPdf(true);
+    try {
+      // Run the COMPLETE automatic pipeline:
+      // PDF Upload -> Text Extraction -> Document Detection -> Splitting -> Cleaning ->
+      // Classification -> JSON Extraction -> AI Analysis -> Supporting Document Recommendations
+      const data = await analyzePdfApi(
+        file,
+        {
+          provider: selectedProvider,
+          password: passwordValue || undefined,
+        },
+        apiBaseUrl
+      );
+      setNeedsPassword(false);
+      setPendingPdfFile(null);
+      setPdfPassword('');
+
+      const pages = Array.isArray(data.pages) ? data.pages : [];
+      const pageCount = data.page_count || pages.length;
+      const orderedText = pages
+        .filter((p) => (p.text || '').trim().length > 0)
+        .map((p) =>
+          pageCount > 1
+            ? `--- Original PDF Page ${p.page_number} ---\n${p.text.trim()}`
+            : p.text.trim()
+        )
+        .join('\n\n');
+
+      onRawTextChange(orderedText);
+      onPdfExtracted?.(data);
+    } catch (err) {
+      if (err.errorType === 'password_protected') {
+        setNeedsPassword(true);
+        setPendingPdfFile(file);
+      } else {
+        setNeedsPassword(false);
+        setPendingPdfFile(null);
+      }
+      setPdfError({
+        errorType: err.errorType || 'pdf_error',
+        message: err.message || 'Failed to analyze PDF.',
+      });
+    } finally {
+      setIsExtractingPdf(false);
+    }
+  };
+
+  const handlePdfUpload = (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+      setPdfError({
+        errorType: 'invalid_file',
+        message: 'Invalid file type. Please select a .pdf file.',
+      });
+      return;
+    }
+    setPdfPassword('');
+    runPdfExtraction(file, '');
+  };
+
+  const handleClearClick = () => {
+    setPdfError(null);
+    setNeedsPassword(false);
+    setPendingPdfFile(null);
+    setPdfPassword('');
+    onClear();
   };
 
   const toggleOption = (key) => {
@@ -69,6 +162,7 @@ export default function RawTextInput({
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => fileInputRef.current?.click()}
+            disabled={isExtractingPdf}
           >
             <Upload size={14} />
             Upload .txt
@@ -82,9 +176,25 @@ export default function RawTextInput({
           />
           <button
             type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => pdfInputRef.current?.click()}
+            disabled={isExtractingPdf}
+          >
+            {isExtractingPdf ? <Loader2 size={14} className="spin" /> : <FileUp size={14} />}
+            {isExtractingPdf ? 'Detecting & Analyzing PDF...' : 'Upload .pdf'}
+          </button>
+          <input
+            ref={pdfInputRef}
+            type="file"
+            accept=".pdf,application/pdf"
+            className="file-input-hidden"
+            onChange={handlePdfUpload}
+          />
+          <button
+            type="button"
             className="btn btn-ghost btn-sm"
-            onClick={onClear}
-            disabled={!rawText && !isCleaning}
+            onClick={handleClearClick}
+            disabled={!rawText && !isCleaning && !isExtractingPdf && !pdfError}
           >
             <Trash2 size={14} />
             Clear
@@ -93,12 +203,145 @@ export default function RawTextInput({
       </div>
 
       <div className="card-body">
+        {pdfError && (
+          <div className="alert alert-error" role="alert" style={{ marginBottom: 12 }}>
+            <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div className="alert-content">
+              <div className="alert-title">
+                {pdfError.errorType === 'password_protected' && 'Password-Protected PDF'}
+                {pdfError.errorType === 'corrupted_pdf' && 'Corrupted or Invalid PDF'}
+                {pdfError.errorType === 'empty_pdf' && 'Empty or Unreadable PDF'}
+                {pdfError.errorType === 'ocr_unavailable' && 'OCR Engine Unavailable'}
+                {pdfError.errorType === 'not_configured' && 'AI Provider Not Configured'}
+                {pdfError.errorType === 'service_unavailable' && 'Gemini Temporarily Unavailable'}
+                {pdfError.errorType === 'quota_exceeded' && 'AI Quota / Rate Limit Exceeded'}
+                {![
+                  'password_protected',
+                  'corrupted_pdf',
+                  'empty_pdf',
+                  'ocr_unavailable',
+                  'not_configured',
+                  'service_unavailable',
+                  'quota_exceeded',
+                ].includes(pdfError.errorType) && 'PDF Upload Error'}
+              </div>
+              <div>{pdfError.message}</div>
+            </div>
+          </div>
+        )}
+
+        {needsPassword && pendingPdfFile && (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 10,
+              padding: '10px 12px',
+              marginBottom: 12,
+              borderRadius: 'var(--radius-md)',
+              border: '1px solid var(--warning-border)',
+              background: 'var(--warning-soft)',
+            }}
+          >
+            <Lock size={15} color="#b45309" />
+            <label htmlFor="raw-pdf-password" style={{ fontSize: 12.5, fontWeight: 600 }}>
+              Password for {pendingPdfFile.name}:
+            </label>
+            <input
+              id="raw-pdf-password"
+              type="password"
+              value={pdfPassword}
+              onChange={(e) => setPdfPassword(e.target.value)}
+              placeholder="Enter PDF password"
+              style={{
+                flex: '1 1 180px',
+                padding: '5px 9px',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid var(--border-strong)',
+                background: '#fff',
+                fontSize: 12.5,
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => runPdfExtraction(pendingPdfFile, pdfPassword)}
+              disabled={isExtractingPdf || !pdfPassword}
+            >
+              Unlock &amp; Extract
+            </button>
+          </div>
+        )}
+
+        {pdfInfo && (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '8px 12px',
+              marginBottom: 10,
+              borderRadius: 'var(--radius-sm)',
+              border: '1px solid var(--accent-border)',
+              background: 'var(--accent-soft)',
+              fontSize: 12,
+              color: '#1e3a8a',
+            }}
+          >
+            <span>
+              <strong>PDF Analyzed Automatically:</strong> {pdfInfo.filename} · {pdfInfo.page_count}{' '}
+              page{pdfInfo.page_count === 1 ? '' : 's'} ·{' '}
+              <strong>
+                {pdfInfo.detected_document_count ?? 1} Document
+                {(pdfInfo.detected_document_count ?? 1) === 1 ? '' : 's'} Detected
+              </strong>{' '}
+              (Digital: {pdfInfo.digital_page_count ?? 0}, OCR: {pdfInfo.ocr_page_count ?? 0},
+              Mixed: {pdfInfo.mixed_page_count ?? 0}
+              {pdfInfo.unreadable_page_count > 0
+                ? `, Blank/Unreadable: ${pdfInfo.unreadable_page_count}`
+                : ''}
+              )
+            </span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() =>
+                document
+                  .getElementById('multi-doc-results')
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              }
+            >
+              View {pdfInfo.detected_document_count ?? 1} Document Result
+              {(pdfInfo.detected_document_count ?? 1) === 1 ? '' : 's'}
+            </button>
+          </div>
+        )}
+
+        {Array.isArray(pdfInfo?.warnings) && pdfInfo.warnings.length > 0 && (
+          <div className="alert alert-warning" style={{ marginBottom: 10 }}>
+            <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div className="alert-content">
+              <div className="alert-title">PDF Extraction Warnings</div>
+              <ul style={{ margin: '2px 0 0', paddingLeft: 16 }}>
+                {pdfInfo.warnings.map((w, idx) => (
+                  <li key={idx} style={{ fontSize: 12 }}>
+                    {w}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
         <textarea
           id="ocr-raw-text"
           className="mono-textarea"
           value={rawText}
           onChange={(e) => onRawTextChange(e.target.value)}
-          placeholder="Paste plain OCR text here, upload a .txt file, or click 'Load Sample Deed' to test..."
+          placeholder="Paste plain OCR text here, upload a .txt or .pdf file, or click 'Load Sample Deed' to test..."
           spellCheck={false}
         />
 

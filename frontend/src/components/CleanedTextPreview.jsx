@@ -236,10 +236,22 @@ export default function CleanedTextPreview({
                   <div className="alert-title">
                     {aiError.errorType === 'invalid_json' && 'AI Model Returned an Invalid Response'}
                     {aiError.errorType === 'not_configured' && 'AI Provider Not Configured'}
+                    {aiError.errorType === 'invalid_api_key' && 'Gemini API Key Rejected'}
+                    {aiError.errorType === 'quota_exceeded' && 'AI Quota / Rate Limit Exceeded'}
+                    {aiError.errorType === 'service_unavailable' && 'Gemini Temporarily Unavailable'}
+                    {aiError.errorType === 'timeout' && 'AI Request Timed Out'}
+                    {aiError.errorType === 'model_not_found' && 'Configured AI Model Unavailable'}
                     {aiError.errorType === 'empty_input' && 'No Cleaned Text Available'}
-                    {!['invalid_json', 'not_configured', 'empty_input'].includes(
-                      aiError.errorType
-                    ) && 'AI Processing Error'}
+                    {![
+                      'invalid_json',
+                      'not_configured',
+                      'invalid_api_key',
+                      'quota_exceeded',
+                      'service_unavailable',
+                      'timeout',
+                      'model_not_found',
+                      'empty_input',
+                    ].includes(aiError.errorType) && 'AI Processing Error'}
                   </div>
                   <div>{aiError.message}</div>
                   {aiError.requiredEnv?.length > 0 && (

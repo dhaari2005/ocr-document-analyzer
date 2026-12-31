@@ -12,16 +12,30 @@ Stage 2: POST /api/ai/extract-json
 
 from __future__ import annotations
 
+import io
+import json
 import logging
+import os
+import socket
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, send_file
 from flask_cors import CORS
 
 from ai_service import get_provider, list_providers
 from ai_service.base import AIProviderError, AIProviderNotConfiguredError
 from config import Config, config as default_config
+from services.doc_library import (
+    delete_library_document,
+    get_library_document,
+    list_library_documents,
+    resolve_library_file_path,
+    resolve_original_pdf_path,
+    save_exported_results_pdf_to_library,
+)
 from services.document_analyzer import (
     UnreadableDocumentError,
     analyze_document_and_recommend,
@@ -36,6 +50,20 @@ from services.json_validator import (
     parse_ai_json_response,
 )
 from services.keyword_dataset import get_keyword_dataset, get_raw_dataset_json
+from services.multi_doc_pipeline import (
+    analyze_image_document,
+    analyze_pdf_documents,
+    inspect_pdf_documents,
+    reanalyze_pdf_with_segments,
+)
+from services.ocr_engine import (
+    SUPPORTED_IMAGE_EXTENSIONS,
+    ImageValidationError,
+    OCRUnavailableError,
+    is_local_tesseract_available,
+)
+from services.pdf_processor import PDFProcessingError, extract_pdf_pages
+from services.processed_pdf_generator import generate_results_export_pdf_bytes
 from services.readable_formatter import format_deed_json_to_text
 from services.text_cleaner import CleaningOptions, clean_ocr_text
 
@@ -46,7 +74,8 @@ logger = logging.getLogger("ocr_pipeline")
 def create_app(cfg: Config | None = None) -> Flask:
     active_cfg = cfg or default_config
     app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB payload limit
+    max_mb = max(5, int(getattr(active_cfg, "max_upload_mb", 50) or 50))
+    app.config["MAX_CONTENT_LENGTH"] = max_mb * 1024 * 1024  # Configurable upload limit (default 50 MB)
 
     CORS(app, resources={r"/api/*": {"origins": active_cfg.cors_origins}})
 
@@ -79,6 +108,9 @@ def create_app(cfg: Config | None = None) -> Flask:
                     "stages": {
                         "noise_removal": True,
                         "ai_json_generation": True,
+                        "multi_document_pdf": True,
+                        "image_ocr": True,
+                        "doc_library": True,
                     },
                     "default_provider": active_cfg.ai_provider,
                     "any_ai_configured": any(p["configured"] for p in providers),
@@ -407,9 +439,434 @@ def create_app(cfg: Config | None = None) -> Flask:
             200,
         )
 
+    # ------------------------------------------------------------------
+    # ADDITIVE: Multi-Document PDF & Image Upload / Analysis Endpoints
+    # ------------------------------------------------------------------
+    def _parse_bool_form(value: str | None, default: bool = True) -> bool:
+        if value is None or not str(value).strip():
+            return default
+        return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+    def _safe_filename(raw_name: str | None, fallback: str) -> str:
+        name = os.path.basename((raw_name or "").strip())
+        return name if name else fallback
+
+    @app.get("/api/upload/capabilities")
+    def upload_capabilities_endpoint() -> tuple[Any, int]:
+        tess_ok, tess_status = is_local_tesseract_available()
+        providers = list_providers(active_cfg)
+        vision_capable = [
+            {**p, "supports_vision_ocr": p["id"] in {"gemini", "openai_compatible"}}
+            for p in providers
+        ]
+        return (
+            jsonify(
+                {
+                    "supported_extensions": [".txt", ".pdf", ".jpg", ".jpeg", ".png"],
+                    "max_upload_mb": max_mb,
+                    "pdf_max_pages": active_cfg.pdf_max_pages,
+                    "pdf_ocr_dpi": active_cfg.pdf_ocr_dpi,
+                    "tesseract_available": tess_ok,
+                    "tesseract_status": tess_status,
+                    "providers": vision_capable,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/pdf/extract-text")
+    def pdf_extract_text_endpoint() -> tuple[Any, int]:
+        """Extract ordered page text from a single- or multi-document PDF (digital + scanned OCR)."""
+        uploaded = request.files.get("file")
+        if uploaded is None or not uploaded.filename:
+            return jsonify({"error": "Please upload a PDF file using the 'file' form field."}), 400
+        filename = _safe_filename(uploaded.filename, "uploaded.pdf")
+        if not filename.lower().endswith(".pdf"):
+            return jsonify({"error": "Invalid file type. Please upload a .pdf file.", "error_type": "invalid_file"}), 400
+
+        password = request.form.get("password") or None
+        requested_provider = request.form.get("provider") or None
+        pdf_bytes = uploaded.read()
+
+        try:
+            provider = None
+            try:
+                provider = get_provider(requested_provider, cfg=active_cfg)
+            except AIProviderError:
+                provider = None
+
+            extraction = extract_pdf_pages(
+                pdf_bytes,
+                provider=provider,
+                password=password,
+                filename=filename,
+                ocr_dpi=active_cfg.pdf_ocr_dpi,
+                max_pages=active_cfg.pdf_max_pages,
+            )
+
+            pages = extraction["pages"]
+            page_count = extraction["page_count"]
+            blocks: list[str] = []
+            for p in pages:
+                p_text = (p.get("text") or "").strip()
+                pn = p["page_number"]
+                if p_text:
+                    if page_count > 1:
+                        blocks.append(f"--- Page {pn} ---\n{p_text}")
+                    else:
+                        blocks.append(p_text)
+
+            combined_text = "\n\n".join(blocks).strip()
+            if not combined_text:
+                return (
+                    jsonify(
+                        {
+                            "error": "This PDF contains no readable text or extractable content.",
+                            "error_type": "empty_pdf",
+                        }
+                    ),
+                    400,
+                )
+
+            return (
+                jsonify(
+                    {
+                        "filename": filename,
+                        "page_count": page_count,
+                        "text": combined_text,
+                        "digital_page_count": extraction["digital_page_count"],
+                        "ocr_page_count": extraction["ocr_page_count"],
+                        "mixed_page_count": extraction["mixed_page_count"],
+                        "unreadable_page_count": extraction["unreadable_page_count"],
+                        "ocr_engines_used": extraction["ocr_engines_used"],
+                        "warnings": extraction["warnings"],
+                    }
+                ),
+                200,
+            )
+        except PDFProcessingError as exc:
+            return jsonify({"error": str(exc), "error_type": exc.error_type}), exc.status_code
+        except Exception as exc:
+            logger.exception("Unexpected error extracting text from PDF")
+            return jsonify({"error": f"Failed to extract PDF text: {exc}", "error_type": "internal_error"}), 500
+
+    @app.post("/api/pdf/inspect")
+    def pdf_inspect_endpoint() -> tuple[Any, int]:
+        uploaded = request.files.get("file")
+        if uploaded is None or not uploaded.filename:
+            return jsonify({"error": "Please upload a PDF file using the 'file' form field."}), 400
+        filename = _safe_filename(uploaded.filename, "uploaded.pdf")
+        if not filename.lower().endswith(".pdf"):
+            return jsonify({"error": "Invalid file type. Please upload a .pdf file."}), 400
+        password = request.form.get("password") or None
+        requested_provider = request.form.get("provider") or None
+        pdf_bytes = uploaded.read()
+        try:
+            provider = None
+            try:
+                provider = get_provider(requested_provider, cfg=active_cfg)
+            except AIProviderError:
+                provider = None
+            result = inspect_pdf_documents(
+                pdf_bytes,
+                filename,
+                provider=provider,
+                password=password,
+                ocr_dpi=active_cfg.pdf_ocr_dpi,
+                max_pages=active_cfg.pdf_max_pages,
+            )
+            return jsonify(result), 200
+        except PDFProcessingError as exc:
+            return jsonify({"error": str(exc), "error_type": exc.error_type}), exc.status_code
+        except Exception as exc:
+            logger.exception("Unexpected error inspecting PDF")
+            return jsonify({"error": f"Failed to inspect PDF: {exc}", "error_type": "internal_error"}), 500
+
+    @app.post("/api/pdf/analyze")
+    def pdf_analyze_endpoint() -> tuple[Any, int]:
+        uploaded = request.files.get("file")
+        if uploaded is None or not uploaded.filename:
+            return jsonify({"error": "Please upload a PDF file using the 'file' form field."}), 400
+        filename = _safe_filename(uploaded.filename, "uploaded.pdf")
+        if not filename.lower().endswith(".pdf"):
+            return jsonify({"error": "Invalid file type. Please upload a .pdf file."}), 400
+        password = request.form.get("password") or None
+        requested_provider = request.form.get("provider") or None
+        run_cleaning = _parse_bool_form(request.form.get("clean_text"), default=True)
+        custom_segments = None
+        raw_segments = request.form.get("segments")
+        if raw_segments and raw_segments.strip():
+            try:
+                parsed = json.loads(raw_segments)
+                if not isinstance(parsed, list):
+                    return jsonify({"error": "Field 'segments' must be a JSON array."}), 400
+                custom_segments = parsed
+            except json.JSONDecodeError as exc:
+                return jsonify({"error": f"Invalid JSON in 'segments': {exc.msg}"}), 400
+        pdf_bytes = uploaded.read()
+        try:
+            provider = get_provider(requested_provider, cfg=active_cfg)
+            result = analyze_pdf_documents(
+                pdf_bytes,
+                filename,
+                provider,
+                password=password,
+                custom_segments=custom_segments,
+                run_cleaning=run_cleaning,
+                ocr_dpi=active_cfg.pdf_ocr_dpi,
+                max_pages=active_cfg.pdf_max_pages,
+                max_workers=active_cfg.multi_doc_max_workers,
+                save_to_library=_parse_bool_form(request.form.get("save_to_library"), default=True),
+                library_dir=active_cfg.doc_library_dir,
+            )
+            return jsonify(result), 200
+        except PDFProcessingError as exc:
+            return jsonify({"error": str(exc), "error_type": exc.error_type}), exc.status_code
+        except AIProviderNotConfiguredError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "error_type": exc.error_type,
+                        "provider": exc.provider,
+                        "required_env": exc.required_env,
+                    }
+                ),
+                exc.status_code,
+            )
+        except AIProviderError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "error_type": exc.error_type,
+                        "provider": exc.provider,
+                    }
+                ),
+                exc.status_code,
+            )
+        except Exception as exc:
+            logger.exception("Unexpected error analyzing multi-document PDF")
+            return jsonify({"error": f"Failed to analyze PDF: {exc}", "error_type": "internal_error"}), 500
+
+    @app.post("/api/pdf/reanalyze-boundaries")
+    def pdf_reanalyze_boundaries_endpoint() -> tuple[Any, int]:
+        payload = request.get_json(silent=True)
+        if payload is None or not isinstance(payload, dict):
+            return jsonify({"error": "Invalid JSON request body."}), 400
+        pages = payload.get("pages")
+        segments = payload.get("segments")
+        filename = _safe_filename(payload.get("filename"), "uploaded.pdf")
+        requested_provider = payload.get("provider")
+        run_cleaning = bool(payload.get("clean_text", True))
+        if not isinstance(pages, list) or not pages:
+            return jsonify({"error": "Field 'pages' must be a non-empty list of extracted PDF pages."}), 400
+        if not isinstance(segments, list) or not segments:
+            return jsonify({"error": "Field 'segments' must be a non-empty list of document boundaries."}), 400
+        try:
+            provider = get_provider(requested_provider, cfg=active_cfg)
+            result = reanalyze_pdf_with_segments(
+                pages,
+                segments,
+                filename,
+                provider,
+                run_cleaning=run_cleaning,
+                max_workers=active_cfg.multi_doc_max_workers,
+            )
+            return jsonify(result), 200
+        except AIProviderNotConfiguredError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "error_type": exc.error_type,
+                        "provider": exc.provider,
+                        "required_env": exc.required_env,
+                    }
+                ),
+                exc.status_code,
+            )
+        except AIProviderError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "error_type": exc.error_type,
+                        "provider": exc.provider,
+                    }
+                ),
+                exc.status_code,
+            )
+        except Exception as exc:
+            logger.exception("Unexpected error re-analyzing PDF with custom boundaries")
+            return jsonify({"error": f"Failed to re-analyze PDF: {exc}", "error_type": "internal_error"}), 500
+
+    @app.post("/api/image/analyze")
+    def image_analyze_endpoint() -> tuple[Any, int]:
+        uploaded = request.files.get("file")
+        if uploaded is None or not uploaded.filename:
+            return jsonify({"error": "Please upload an image file (JPG, JPEG, or PNG) using the 'file' form field."}), 400
+        filename = _safe_filename(uploaded.filename, "uploaded_image.png")
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in SUPPORTED_IMAGE_EXTENSIONS:
+            return (
+                jsonify(
+                    {
+                        "error": f"Unsupported image extension '{ext or 'none'}'. Please upload JPG, JPEG, or PNG.",
+                        "error_type": "unsupported_image_format",
+                    }
+                ),
+                400,
+            )
+        requested_provider = request.form.get("provider") or None
+        run_cleaning = _parse_bool_form(request.form.get("clean_text"), default=True)
+        image_bytes = uploaded.read()
+        try:
+            provider = get_provider(requested_provider, cfg=active_cfg)
+            result = analyze_image_document(
+                image_bytes,
+                filename,
+                provider,
+                run_cleaning=run_cleaning,
+            )
+            return jsonify(result), 200
+        except (ImageValidationError, OCRUnavailableError) as exc:
+            return jsonify({"error": str(exc), "error_type": exc.error_type}), exc.status_code
+        except AIProviderNotConfiguredError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "error_type": exc.error_type,
+                        "provider": exc.provider,
+                        "required_env": exc.required_env,
+                    }
+                ),
+                exc.status_code,
+            )
+        except AIProviderError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "error_type": exc.error_type,
+                        "provider": exc.provider,
+                    }
+                ),
+                exc.status_code,
+            )
+        except Exception as exc:
+            logger.exception("Unexpected error analyzing uploaded image")
+            return jsonify({"error": f"Failed to analyze image: {exc}", "error_type": "internal_error"}), 500
+
+    # ------------------------------------------------------------------
+    # ADDITIVE: Doc Library Endpoints (individual generated PDFs)
+    # ------------------------------------------------------------------
+    @app.get("/api/library/documents")
+    def library_list_endpoint() -> tuple[Any, int]:
+        search = request.args.get("search") or None
+        source_sha256 = request.args.get("source_sha256") or None
+        docs = list_library_documents(
+            base_dir=active_cfg.doc_library_dir,
+            search=search,
+            original_pdf_sha256=source_sha256,
+        )
+        return jsonify({"documents": docs, "total": len(docs)}), 200
+
+    @app.get("/api/library/documents/<doc_id>")
+    def library_detail_endpoint(doc_id: str) -> tuple[Any, int]:
+        doc = get_library_document(doc_id, base_dir=active_cfg.doc_library_dir)
+        if not doc:
+            return jsonify({"error": "Document not found in Doc Library."}), 404
+        return jsonify({"document": doc}), 200
+
+    @app.get("/api/library/documents/<doc_id>/file")
+    def library_file_endpoint(doc_id: str) -> Any:
+        resolved = resolve_library_file_path(doc_id, base_dir=active_cfg.doc_library_dir)
+        if not resolved:
+            return jsonify({"error": "PDF file not found in Doc Library."}), 404
+        file_path, download_name = resolved
+        as_attachment = request.args.get("download") in {"1", "true", "yes"}
+        return send_file(
+            file_path,
+            mimetype="application/pdf",
+            as_attachment=as_attachment,
+            download_name=download_name,
+        )
+
+    @app.get("/api/library/originals/<sha256>/file")
+    def library_original_file_endpoint(sha256: str) -> Any:
+        resolved = resolve_original_pdf_path(sha256, base_dir=active_cfg.doc_library_dir)
+        if not resolved:
+            return jsonify({"error": "Original uploaded PDF not found in Doc Library."}), 404
+        file_path, download_name = resolved
+        as_attachment = request.args.get("download") in {"1", "true", "yes"}
+        return send_file(
+            file_path,
+            mimetype="application/pdf",
+            as_attachment=as_attachment,
+            download_name=download_name,
+        )
+
+    @app.post("/api/export/results-pdf")
+    def export_results_pdf_endpoint() -> Any:
+        """Export the already-displayed processed result cards into ONE PDF (optionally saving to Doc Library)."""
+        payload = request.get_json(silent=True)
+        if payload is None or not isinstance(payload, dict):
+            return jsonify({"error": "Invalid JSON request body."}), 400
+
+        filename = _safe_filename(payload.get("filename"), "analysis-results")
+        documents = payload.get("documents")
+        save_to_library = bool(payload.get("save_to_library")) or request.args.get("save_to_library") in {"1", "true", "yes"}
+        if not isinstance(documents, list) or not documents:
+            return jsonify({"error": "Field 'documents' must be a non-empty list of processed results."}), 400
+
+        try:
+            pdf_bytes = generate_results_export_pdf_bytes(filename=filename, documents=documents)
+            if save_to_library:
+                saved = save_exported_results_pdf_to_library(
+                    pdf_bytes,
+                    filename,
+                    documents,
+                    base_dir=active_cfg.doc_library_dir,
+                )
+                return (
+                    jsonify(
+                        {
+                            "saved": True,
+                            "deduplicated": saved["deduplicated"],
+                            "document": saved["document"],
+                            "download_url": saved["document"]["download_url"],
+                            "view_url": saved["document"]["view_url"],
+                        }
+                    ),
+                    200,
+                )
+
+            stem = os.path.splitext(filename)[0] or "analysis"
+            download_name = f"{stem}-analysis-results.pdf"
+            return send_file(
+                io.BytesIO(pdf_bytes),
+                mimetype="application/pdf",
+                as_attachment=True,
+                download_name=download_name,
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc), "error_type": "invalid_request"}), 400
+        except Exception as exc:
+            logger.exception("Unexpected error exporting analysis results PDF")
+            return jsonify({"error": f"Failed to export PDF: {exc}", "error_type": "internal_error"}), 500
+
+    @app.delete("/api/library/documents/<doc_id>")
+    def library_delete_endpoint(doc_id: str) -> tuple[Any, int]:
+        deleted = delete_library_document(doc_id, base_dir=active_cfg.doc_library_dir)
+        if not deleted:
+            return jsonify({"error": "Document not found in Doc Library."}), 404
+        return jsonify({"deleted": True, "id": doc_id}), 200
+
     @app.errorhandler(413)
     def handle_too_large(_err: Any) -> tuple[Any, int]:
-        return jsonify({"error": "Request payload is too large (max 5 MB)."}), 413
+        return jsonify({"error": f"Request payload is too large (max {max_mb} MB)."}), 413
 
     @app.errorhandler(404)
     def handle_not_found(_err: Any) -> tuple[Any, int]:
@@ -421,4 +878,33 @@ def create_app(cfg: Config | None = None) -> Flask:
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host=default_config.flask_host, port=default_config.flask_port, debug=default_config.flask_debug)
+    host = default_config.flask_host
+    port = default_config.flask_port
+
+    # Prevent silent double-binding on Windows (SO_REUSEADDR) where a stale Flask server
+    # from another directory or environment can intercept requests on the same port.
+    import os
+
+    if os.environ.get("WERKZEUG_RUN_MAIN") != "true":
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.5)
+            if probe.connect_ex((host, port)) == 0:
+                logger.error(
+                    "Port %s on %s is already in use by another process! "
+                    "Stop the existing Flask process before starting this server so requests reach this project.",
+                    port,
+                    host,
+                )
+                sys.exit(1)
+
+    _startup_providers = {p["id"]: p for p in list_providers(default_config)}
+    _gem = _startup_providers.get("gemini", {})
+    logger.info("Starting Flask backend from %s", Path(__file__).resolve().parent)
+    logger.info("Python executable: %s", sys.executable)
+    logger.info(
+        "Default AI provider: %s | Gemini configured: %s (%s)",
+        default_config.ai_provider,
+        _gem.get("configured", False),
+        _gem.get("status", "unknown"),
+    )
+    app.run(host=host, port=port, debug=default_config.flask_debug)

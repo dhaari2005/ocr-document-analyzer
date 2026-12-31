@@ -43,6 +43,7 @@ export default function OcrTextCleaner({
   onRunAi,
   resultTab,
   onResultTabChange,
+  onPdfAnalysisResult,
 }) {
   const [rawText, setRawText] = useState(initialRawText);
   const [options, setOptions] = useState(DEFAULT_OPTIONS);
@@ -54,6 +55,7 @@ export default function OcrTextCleaner({
 
   const [isCleaning, setIsCleaning] = useState(false);
   const [cleanError, setCleanError] = useState(null);
+  const [pdfInfo, setPdfInfo] = useState(null);
 
   useEffect(() => {
     if (initialRawText) {
@@ -99,6 +101,10 @@ export default function OcrTextCleaner({
       if (typeof onCleanedText === 'function') {
         onCleanedText(result.cleaned_text, result.stats);
       }
+      // Only run single-text AI extraction automatically if we don't already have per-document PDF results
+      if (pdfInfo && !pdfInfo.documents?.length && typeof onRunAi === 'function' && result.cleaned_text?.trim()) {
+        onRunAi(result.cleaned_text);
+      }
     } catch (err) {
       setCleanError(err.message || 'Failed to clean OCR text.');
     } finally {
@@ -114,16 +120,22 @@ export default function OcrTextCleaner({
   };
 
   const handleLoadSaleSample = () => {
+    setPdfInfo(null);
+    onPdfAnalysisResult?.(null);
     updateRawText(SAMPLE_SALE_DEED);
     setCleanError(null);
   };
 
   const handleLoadGiftSample = () => {
+    setPdfInfo(null);
+    onPdfAnalysisResult?.(null);
     updateRawText(SAMPLE_GIFT_DEED);
     setCleanError(null);
   };
 
   const handleClear = () => {
+    setPdfInfo(null);
+    onPdfAnalysisResult?.(null);
     updateRawText('');
     setCleanedText('');
     setAutoCleanedText(null);
@@ -171,6 +183,23 @@ export default function OcrTextCleaner({
         onLoadGiftSample={handleLoadGiftSample}
         onClear={handleClear}
         isCleaning={isCleaning}
+        selectedProvider={selectedProvider}
+        apiBaseUrl={apiBaseUrl}
+        pdfInfo={pdfInfo}
+        onPdfExtracted={(info) => {
+          setPdfInfo(info);
+          setCleanError(null);
+          if (info?.documents?.length) {
+            onPdfAnalysisResult?.(info);
+            setTimeout(() => {
+              document
+                .getElementById('multi-doc-results')
+                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }, 150);
+          } else {
+            onPdfAnalysisResult?.(null);
+          }
+        }}
       />
 
       {hasCleanedSection && (

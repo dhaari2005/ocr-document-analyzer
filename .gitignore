@@ -8,6 +8,7 @@ __pycache__/
 .pytest_cache/
 backend/.env
 frontend/.env
+backend/data/doc_library/
 .DS_Store
 # Environment variables and secrets
 .env
