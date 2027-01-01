@@ -210,7 +210,7 @@ export default function App() {
           )}
           <div className={`status-pill ${backendStatus}`}>
             <span className="status-dot" />
-            {backendStatus === 'online' && 'Flask API Connected'}
+            {backendStatus === 'online' && 'FastAPI Connected'}
             {backendStatus === 'offline' && 'Backend Offline'}
             {backendStatus === 'checking' && 'Connecting...'}
           </div>
@@ -256,7 +256,7 @@ export default function App() {
             <div className="alert-content">
               <div className="alert-title">Backend server is not reachable</div>
               <div>
-                Start the Flask API (<code>python app.py</code> inside <code>backend/</code>) and
+                Start the FastAPI server (<code>uvicorn app:app --reload</code> inside <code>backend/</code>) and
                 click Retry.
               </div>
             </div>

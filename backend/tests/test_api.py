@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app import create_app
 from config import Config
@@ -16,18 +17,16 @@ def client():
         gemini_api_key="",
         openai_api_key="",
         ai_api_url="",
-        flask_debug=False,
+        api_reload=False,
     )
-    app = create_app(cfg)
-    app.config["TESTING"] = True
-    with app.test_client() as c:
+    with TestClient(create_app(cfg)) as c:
         yield c
 
 
 def test_health_reports_both_stages_and_unconfigured_ai(client):
     res = client.get("/api/health")
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["status"] == "ok"
     assert body["stages"]["noise_removal"] is True
     assert body["stages"]["ai_json_generation"] is True
@@ -37,7 +36,7 @@ def test_health_reports_both_stages_and_unconfigured_ai(client):
 def test_ai_providers_lists_only_real_providers(client):
     res = client.get("/api/ai/providers")
     assert res.status_code == 200
-    providers = res.get_json()["providers"]
+    providers = res.json()["providers"]
     ids = [p["id"] for p in providers]
     assert ids == ["gemini", "openai_compatible", "custom_api"]
     assert "local" not in ids
@@ -48,8 +47,8 @@ def test_stage1_clean_returns_plain_text_not_json_conversion(client):
     raw = "सत्यमेव जयते\nPage 1 of 2\nFor Official Use Only\nSALE DEED\nRegistration No: DOC-12345\n"
     res = client.post("/api/clean?format=text", json={"raw_text": raw})
     assert res.status_code == 200
-    assert res.mimetype == "text/plain"
-    cleaned = res.get_data(as_text=True)
+    assert res.headers["content-type"].startswith("text/plain")
+    cleaned = res.text
     assert "SALE DEED" in cleaned
     assert "DOC-12345" in cleaned
     assert "Page 1 of 2" not in cleaned
@@ -66,7 +65,7 @@ def test_stage2_missing_credentials_returns_not_configured_never_mock_json(clien
     for provider in ("gemini", "openai_compatible", "custom_api"):
         res = client.post("/api/ai/extract-json", json={"cleaned_text": "SALE DEED text", "provider": provider})
         assert res.status_code == 400
-        body = res.get_json()
+        body = res.json()
         assert body["error_type"] == "not_configured"
         assert "data" not in body
         assert len(body["required_env"]) > 0
@@ -106,7 +105,7 @@ def test_stage2_returns_validated_actual_ai_json_response(client):
         )
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["provider"] == "gemini"
     assert body["model"] == "gemini-3.5-flash-lite"
     # Raw JSON object MUST stay internal to backend — NOT returned to frontend!
@@ -135,7 +134,7 @@ def test_stage2_invalid_json_from_ai_returns_422_with_raw_response(client):
         res = client.post("/api/ai/extract-json", json={"cleaned_text": "SALE DEED text"})
 
     assert res.status_code == 422
-    body = res.get_json()
+    body = res.json()
     assert body["error_type"] == "invalid_json"
     assert "{bad json" in body["raw_response"]
 
@@ -169,7 +168,7 @@ def test_stage2_sale_and_gift_deed_schema_validation(client):
     with patch("app.get_provider", return_value=fake_sale_provider):
         res_sale = client.post("/api/ai/extract-json", json={"cleaned_text": "SALE DEED test"})
     assert res_sale.status_code == 200
-    body_sale = res_sale.get_json()
+    body_sale = res_sale.json()
     assert body_sale["schema_validation"] == {
         "matched_schema": "Sale Deed",
         "expected_key_count": 13,
@@ -191,7 +190,7 @@ def test_stage2_sale_and_gift_deed_schema_validation(client):
     with patch("app.get_provider", return_value=fake_gift_provider):
         res_gift = client.post("/api/ai/extract-json", json={"cleaned_text": "GIFT DEED test"})
     assert res_gift.status_code == 200
-    body_gift = res_gift.get_json()
+    body_gift = res_gift.json()
     assert body_gift["schema_validation"] == {
         "matched_schema": "Gift Deed",
         "expected_key_count": 13,
@@ -211,8 +210,8 @@ def test_stage2_sale_and_gift_deed_schema_validation(client):
     with patch("app.get_provider", return_value=fake_gift_provider):
         res_txt = client.post("/api/ai/extract-json?format=text", json={"cleaned_text": "GIFT DEED test"})
     assert res_txt.status_code == 200
-    assert res_txt.mimetype == "text/plain"
-    assert res_txt.get_data(as_text=True).startswith("Document Type: Gift Deed\nDonor Name: Mr. Narayanan Venkat")
+    assert res_txt.headers["content-type"].startswith("text/plain")
+    assert res_txt.text.startswith("Document Type: Gift Deed\nDonor Name: Mr. Narayanan Venkat")
 
     # Verify unexpected/renamed keys are flagged
     bad_schema_payload = {**SALE_DEED_SCHEMA, "renamed_extra_key": "oops"}
@@ -223,14 +222,14 @@ def test_stage2_sale_and_gift_deed_schema_validation(client):
     with patch("app.get_provider", return_value=fake_bad_provider):
         res_bad = client.post("/api/ai/extract-json", json={"cleaned_text": "SALE DEED test"})
     assert res_bad.status_code == 200
-    assert res_bad.get_json()["schema_validation"]["schema_valid"] is False
-    assert res_bad.get_json()["schema_validation"]["unexpected_keys"] == ["renamed_extra_key"]
+    assert res_bad.json()["schema_validation"]["schema_valid"] is False
+    assert res_bad.json()["schema_validation"]["unexpected_keys"] == ["renamed_extra_key"]
 
 
 def test_dataset_endpoint_exposes_editable_json_dataset(client):
     res = client.get("/api/dataset")
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert "summary" in body
     assert "dataset" in body
     assert "ta" in body["summary"]["languages"]

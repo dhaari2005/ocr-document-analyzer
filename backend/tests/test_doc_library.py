@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pymupdf
 import pytest
+from fastapi.testclient import TestClient
 
 from ai_service.base import GIFT_DEED_SCHEMA, SALE_DEED_SCHEMA
 from app import create_app
@@ -139,12 +140,11 @@ def lib_client(tmp_path):
         Config(
             ai_provider="gemini",
             gemini_api_key="test-key",
-            flask_debug=False,
+            api_reload=False,
             doc_library_dir=str(lib_dir),
         )
     )
-    app.config["TESTING"] = True
-    with app.test_client() as c:
+    with TestClient(app) as c:
         yield c, lib_dir
 
 
@@ -172,12 +172,12 @@ def test_5_documents_generate_5_separate_individual_pdfs_in_doc_library(lib_clie
     with patch("app.get_provider", return_value=provider):
         res = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(pdf_bytes), "Property_Documents.pdf"), "provider": "gemini"},
-            content_type="multipart/form-data",
+            files={"file": ("Property_Documents.pdf", io.BytesIO(pdf_bytes))},
+            data={"provider": "gemini"},
         )
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["detected_document_count"] == 5
     assert body["consolidated_document"] is None
     assert body["library_all_saved"] is True
@@ -234,14 +234,14 @@ def test_5_documents_generate_5_separate_individual_pdfs_in_doc_library(lib_clie
     orig_path, orig_name = resolve_original_pdf_path(orig_sha, base_dir=lib_dir)
     assert orig_name == "Property_Documents.pdf"
     assert orig_path.read_bytes() == pdf_bytes
-    assert client.get(f"/api/library/originals/{orig_sha}/file").data == pdf_bytes
+    assert client.get(f"/api/library/originals/{orig_sha}/file").content == pdf_bytes
 
     # Doc Library has EXACTLY 5 entries
-    assert client.get("/api/library/documents").get_json()["total"] == 5
+    assert client.get("/api/library/documents").json()["total"] == 5
 
     # Inline view & attachment download work independently
     gift_id = lib_docs[1]["id"]
-    assert client.get(f"/api/library/documents/{gift_id}/file").mimetype == "application/pdf"
+    assert client.get(f"/api/library/documents/{gift_id}/file").headers["content-type"].startswith("application/pdf")
     r_dl = client.get(f"/api/library/documents/{gift_id}/file?download=1")
     assert "attachment" in (r_dl.headers.get("Content-Disposition") or "").lower()
     assert "Gift_Deed.pdf" in (r_dl.headers.get("Content-Disposition") or "")
@@ -250,16 +250,16 @@ def test_5_documents_generate_5_separate_individual_pdfs_in_doc_library(lib_clie
     with patch("app.get_provider", return_value=provider):
         res2 = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(pdf_bytes), "Property_Documents.pdf"), "provider": "gemini"},
-            content_type="multipart/form-data",
+            files={"file": ("Property_Documents.pdf", io.BytesIO(pdf_bytes))},
+            data={"provider": "gemini"},
         )
     assert res2.status_code == 200
-    assert client.get("/api/library/documents").get_json()["total"] == 5
-    assert all(d.get("deduplicated") is True for d in res2.get_json()["library_documents"])
+    assert client.get("/api/library/documents").json()["total"] == 5
+    assert all(d.get("deduplicated") is True for d in res2.json()["library_documents"])
 
     # Deleting 1 leaves 4 AND keeps original PDF referenced by remaining 4!
     assert client.delete(f"/api/library/documents/{gift_id}").status_code == 200
-    assert client.get("/api/library/documents").get_json()["total"] == 4
+    assert client.get("/api/library/documents").json()["total"] == 4
     assert client.get(f"/api/library/originals/{orig_sha}/file").status_code == 200
 
 

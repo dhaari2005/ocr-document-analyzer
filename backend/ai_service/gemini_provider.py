@@ -160,7 +160,7 @@ def _build_gemini_http_error(
     if _is_model_unavailable_error(status_code, api_status, api_message):
         return AIProviderError(
             f"Gemini model '{model}' is not available (HTTP {status_code}). "
-            f"Update GEMINI_MODEL in backend/.env (e.g., {DEFAULT_GEMINI_MODEL}) and restart Flask.{models_note} {api_message}".strip(),
+            f"Update GEMINI_MODEL in backend/.env (e.g., {DEFAULT_GEMINI_MODEL}) and restart FastAPI.{models_note} {api_message}".strip(),
             status_code=502,
             provider=provider_name,
             error_type="model_not_found",
@@ -223,7 +223,7 @@ class GeminiProvider(AIProvider):
         configured, message = self.is_configured()
         if not configured:
             raise AIProviderNotConfiguredError(
-                f"{message} Add your Gemini API key to backend/.env and restart the Flask server.",
+                f"{message} Add your Gemini API key to backend/.env and restart the FastAPI server.",
                 provider=self.name,
                 required_env=self.required_env,
             )

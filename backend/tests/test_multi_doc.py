@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pymupdf
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from ai_service.base import GIFT_DEED_SCHEMA, SALE_DEED_SCHEMA
@@ -183,19 +184,18 @@ def client(tmp_path):
         Config(
             ai_provider="gemini",
             gemini_api_key="test-key",
-            flask_debug=False,
+            api_reload=False,
             doc_library_dir=str(tmp_path / "doc_library"),
         )
     )
-    app.config["TESTING"] = True
-    with app.test_client() as c:
+    with TestClient(app) as c:
         yield c
 
 
 def test_upload_capabilities_endpoint(client):
     res = client.get("/api/upload/capabilities")
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert ".pdf" in body["supported_extensions"]
     assert ".jpg" in body["supported_extensions"]
     assert ".jpeg" in body["supported_extensions"]
@@ -229,12 +229,12 @@ def test_multi_document_pdf_5_documents_varying_lengths(client):
     with patch("app.get_provider", return_value=provider):
         res = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(pdf_bytes), "Property_Documents.pdf"), "provider": "gemini"},
-            content_type="multipart/form-data",
+            files={"file": ("Property_Documents.pdf", io.BytesIO(pdf_bytes))},
+            data={"provider": "gemini"},
         )
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["filename"] == "Property_Documents.pdf"
     assert body["page_count"] == 9
     assert body["detected_document_count"] == 5
@@ -269,12 +269,11 @@ def test_single_document_multi_page_pdf_not_falsely_split(client):
     with patch("app.get_provider", return_value=provider):
         res = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(pdf_bytes), "Single_Sale_Deed.pdf")},
-            content_type="multipart/form-data",
+            files={"file": ("Single_Sale_Deed.pdf", io.BytesIO(pdf_bytes))},
         )
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["page_count"] == 3
     assert body["detected_document_count"] == 1
     assert body["documents"][0]["page_range_label"] == "1–3"
@@ -292,12 +291,11 @@ def test_pdf_with_12_documents_has_no_fixed_limit(client):
     with patch("app.get_provider", return_value=provider):
         res = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(pdf_bytes), "Twelve_Receipts.pdf")},
-            content_type="multipart/form-data",
+            files={"file": ("Twelve_Receipts.pdf", io.BytesIO(pdf_bytes))},
         )
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["detected_document_count"] == 12
     assert len(body["documents"]) == 12
 
@@ -309,42 +307,40 @@ def test_corrupted_and_password_protected_pdfs(client):
     with patch("app.get_provider", return_value=provider):
         res_bad = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(b"not a real pdf bytes"), "broken.pdf")},
-            content_type="multipart/form-data",
+            files={"file": ("broken.pdf", io.BytesIO(b"not a real pdf bytes"))},
         )
     assert res_bad.status_code == 400
-    assert res_bad.get_json()["error_type"] == "corrupted_pdf"
+    assert res_bad.json()["error_type"] == "corrupted_pdf"
 
     # Password-protected PDF without password
     enc_bytes = _make_pdf_bytes(["SALE DEED\nDocument No: ENC-1\nSeller: A\nBuyer: B"], password="secret123")
     with patch("app.get_provider", return_value=provider):
         res_locked = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(enc_bytes), "locked.pdf")},
-            content_type="multipart/form-data",
+            files={"file": ("locked.pdf", io.BytesIO(enc_bytes))},
         )
     assert res_locked.status_code == 400
-    assert res_locked.get_json()["error_type"] == "password_protected"
+    assert res_locked.json()["error_type"] == "password_protected"
 
     # Wrong password
     with patch("app.get_provider", return_value=provider):
         res_wrong = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(enc_bytes), "locked.pdf"), "password": "wrong"},
-            content_type="multipart/form-data",
+            files={"file": ("locked.pdf", io.BytesIO(enc_bytes))},
+            data={"password": "wrong"},
         )
     assert res_wrong.status_code == 400
-    assert res_wrong.get_json()["error_type"] == "password_protected"
+    assert res_wrong.json()["error_type"] == "password_protected"
 
     # Correct password succeeds!
     with patch("app.get_provider", return_value=provider):
         res_ok = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(enc_bytes), "locked.pdf"), "password": "secret123"},
-            content_type="multipart/form-data",
+            files={"file": ("locked.pdf", io.BytesIO(enc_bytes))},
+            data={"password": "secret123"},
         )
     assert res_ok.status_code == 200
-    assert res_ok.get_json()["detected_document_count"] == 1
+    assert res_ok.json()["detected_document_count"] == 1
 
 
 def test_mixed_content_pdf_digital_scanned_and_blank_page(client):
@@ -359,12 +355,11 @@ def test_mixed_content_pdf_digital_scanned_and_blank_page(client):
     with patch("app.get_provider", return_value=provider):
         res = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(pdf_bytes), "Mixed.pdf")},
-            content_type="multipart/form-data",
+            files={"file": ("Mixed.pdf", io.BytesIO(pdf_bytes))},
         )
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["page_count"] == 3
     assert body["digital_page_count"] == 1
     assert body["ocr_page_count"] == 1
@@ -393,7 +388,7 @@ def test_manual_boundary_correction_reanalyze_endpoint(client):
         )
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["boundary_method"] == "manual"
     assert body["detected_document_count"] == 2
     assert [d["page_range_label"] for d in body["documents"]] == ["1–2", "3"]
@@ -420,11 +415,11 @@ def test_image_upload_png_and_jpeg_and_validation(client):
         with patch("app.get_provider", return_value=provider):
             res = client.post(
                 "/api/image/analyze",
-                data={"file": (io.BytesIO(img_bytes), f"deed{ext}"), "provider": "gemini"},
-                content_type="multipart/form-data",
+                files={"file": (f"deed{ext}", io.BytesIO(img_bytes))},
+                data={"provider": "gemini"},
             )
         assert res.status_code == 200
-        body = res.get_json()
+        body = res.json()
         assert body["upload_type"] == "image"
         assert body["detected_document_count"] == 1
         assert body["documents"][0]["detected_document_type"] == "Sale Deed"
@@ -433,8 +428,7 @@ def test_image_upload_png_and_jpeg_and_validation(client):
     # Unsupported extension
     res_bad_ext = client.post(
         "/api/image/analyze",
-        data={"file": (io.BytesIO(b"hello"), "notes.bmp")},
-        content_type="multipart/form-data",
+        files={"file": ("notes.bmp", io.BytesIO(b"hello"))},
     )
     assert res_bad_ext.status_code == 400
 
@@ -442,11 +436,10 @@ def test_image_upload_png_and_jpeg_and_validation(client):
     with patch("app.get_provider", return_value=provider):
         res_corrupt = client.post(
             "/api/image/analyze",
-            data={"file": (io.BytesIO(b"corrupted image bytes"), "bad.png")},
-            content_type="multipart/form-data",
+            files={"file": ("bad.png", io.BytesIO(b"corrupted image bytes"))},
         )
     assert res_corrupt.status_code == 400
-    assert res_corrupt.get_json()["error_type"] == "corrupted_image"
+    assert res_corrupt.json()["error_type"] == "corrupted_image"
 
 
 def test_per_document_error_isolation(client):
@@ -469,12 +462,11 @@ def test_per_document_error_isolation(client):
     with patch("app.get_provider", return_value=provider):
         res = client.post(
             "/api/pdf/analyze",
-            data={"file": (io.BytesIO(pdf_bytes), "PartialFail.pdf")},
-            content_type="multipart/form-data",
+            files={"file": ("PartialFail.pdf", io.BytesIO(pdf_bytes))},
         )
 
     assert res.status_code == 200
-    docs = res.get_json()["documents"]
+    docs = res.json()["documents"]
     assert len(docs) == 2
     assert docs[0]["status"] == "analyzed"
     assert docs[1]["status"] == "error"

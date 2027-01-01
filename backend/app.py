@@ -1,4 +1,4 @@
-"""Flask API server separating Stage 1 (OCR noise removal) and Stage 2 (real AI JSON generation).
+"""FastAPI server separating Stage 1 (OCR noise removal) and Stage 2 (real AI JSON generation).
 
 Stage 1: POST /api/clean
     Input:  Plain OCR text
@@ -12,18 +12,23 @@ Stage 2: POST /api/ai/extract-json
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import os
 import socket
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from flask import Flask, Response, jsonify, request, send_file
-from flask_cors import CORS
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ai_service import get_provider, list_providers
 from ai_service.base import AIProviderError, AIProviderNotConfiguredError
@@ -70,88 +75,245 @@ from services.text_cleaner import CleaningOptions, clean_ocr_text
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("ocr_pipeline")
 
+_AI_ERROR_TYPES = (AIProviderNotConfiguredError, AIProviderError, InvalidJSONResponseError)
 
-def create_app(cfg: Config | None = None) -> Flask:
+
+def _json_error(message: str, status_code: int, **extra: Any) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"error": message, **extra})
+
+
+def _safe_filename(raw_name: Any, fallback: str) -> str:
+    name = os.path.basename(str(raw_name or "").strip())
+    return name if name else fallback
+
+
+def _parse_bool_form(value: str | None, default: bool = True) -> bool:
+    if value is None or not str(value).strip():
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _attachment_headers(filename: str) -> dict[str, str]:
+    try:
+        filename.encode("ascii")
+        return {"Content-Disposition": f'attachment; filename="{filename}"'}
+    except UnicodeEncodeError:
+        ascii_fallback = filename.encode("ascii", "ignore").decode("ascii") or "download.pdf"
+        return {
+            "Content-Disposition": (
+                f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(filename)}'
+            )
+        }
+
+
+def create_app(cfg: Config | None = None) -> FastAPI:
     active_cfg = cfg or default_config
-    app = Flask(__name__)
     max_mb = max(5, int(getattr(active_cfg, "max_upload_mb", 50) or 50))
-    app.config["MAX_CONTENT_LENGTH"] = max_mb * 1024 * 1024  # Configurable upload limit (default 50 MB)
+    max_bytes = max_mb * 1024 * 1024
 
-    CORS(app, resources={r"/api/*": {"origins": active_cfg.cors_origins}})
+    app = FastAPI(title="OCR Deed Processing API", version="1.0.0")
+    app.state.cfg = active_cfg
 
-    def _validate_text(raw_text: Any, field_name: str) -> tuple[str | None, tuple[Any, int] | None]:
+    origins = [origin for origin in (getattr(active_cfg, "cors_origins", None) or []) if origin]
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    @app.middleware("http")
+    async def enforce_upload_limit(request: Request, call_next: Any) -> Any:
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                declared = 0
+            if declared > max_bytes:
+                return _json_error(f"Request payload is too large (max {max_mb} MB).", 413)
+        return await call_next(request)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        if exc.status_code == 404:
+            return _json_error("API endpoint not found.", 404)
+        return _json_error(str(exc.detail), exc.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        return _json_error("Invalid request.", 400)
+
+    @app.exception_handler(AIProviderNotConfiguredError)
+    async def ai_not_configured_handler(_request: Request, exc: AIProviderNotConfiguredError) -> JSONResponse:
+        logger.info("AI provider not configured (%s): %s", exc.provider, exc)
+        return _json_error(
+            str(exc),
+            exc.status_code,
+            error_type=exc.error_type,
+            provider=exc.provider,
+            required_env=exc.required_env,
+        )
+
+    @app.exception_handler(AIProviderError)
+    async def ai_provider_error_handler(_request: Request, exc: AIProviderError) -> JSONResponse:
+        logger.warning("AI provider error (%s): %s", exc.provider, exc)
+        return _json_error(str(exc), exc.status_code, error_type=exc.error_type, provider=exc.provider)
+
+    @app.exception_handler(InvalidJSONResponseError)
+    async def invalid_json_handler(_request: Request, exc: InvalidJSONResponseError) -> JSONResponse:
+        logger.warning("AI model returned invalid JSON: %s", exc)
+        return _json_error(
+            str(exc),
+            422,
+            error_type="invalid_json",
+            raw_response=(exc.raw_response or "")[:4000],
+        )
+
+    async def _read_json_dict(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        try:
+            payload = await request.json()
+        except Exception:
+            return None, _json_error("Invalid JSON request body.", 400)
+        if not isinstance(payload, dict):
+            return None, _json_error("Invalid JSON request body.", 400)
+        return payload, None
+
+    async def _read_text_body(request: Request) -> tuple[str | None, JSONResponse | None]:
+        body = await request.body()
+        if len(body) > max_bytes:
+            return None, _json_error(f"Request payload is too large (max {max_mb} MB).", 413)
+        return body.decode("utf-8", errors="replace"), None
+
+    async def _read_form(request: Request) -> tuple[Any, JSONResponse | None]:
+        try:
+            form = await request.form()
+        except Exception:
+            return None, _json_error("Invalid form data request body.", 400)
+        return form, None
+
+    async def _read_upload(uploaded: Any) -> bytes:
+        data = await uploaded.read()
+        try:
+            await uploaded.close()
+        except Exception:
+            pass
+        return data
+
+    def _form_str(form: Any, key: str) -> str | None:
+        value = form.get(key)
+        return value if isinstance(value, str) else None
+
+    async def _optional_provider(requested_provider: Any) -> Any:
+        try:
+            return await run_in_threadpool(partial(get_provider, requested_provider, cfg=active_cfg))
+        except AIProviderError:
+            return None
+
+    async def _read_pdf_form(
+        request: Request, *, invalid_extension_error_type: str | None = None
+    ) -> tuple[Any, str | None, bytes | None, JSONResponse | None]:
+        form, form_err = await _read_form(request)
+        if form_err:
+            return None, None, None, form_err
+        uploaded = form.get("file")
+        if uploaded is None or not getattr(uploaded, "filename", None):
+            return None, None, None, _json_error(
+                "Please upload a PDF file using the 'file' form field.", 400
+            )
+        filename = _safe_filename(uploaded.filename, "uploaded.pdf")
+        if not filename.lower().endswith(".pdf"):
+            extra = {"error_type": invalid_extension_error_type} if invalid_extension_error_type else {}
+            return None, None, None, _json_error(
+                "Invalid file type. Please upload a .pdf file.", 400, **extra
+            )
+        pdf_bytes = await _read_upload(uploaded)
+        if len(pdf_bytes) > max_bytes:
+            return None, None, None, _json_error(
+                f"Request payload is too large (max {max_mb} MB).", 413
+            )
+        return form, filename, pdf_bytes, None
+
+    def _validate_text(raw_text: Any, field_name: str) -> tuple[str | None, JSONResponse | None]:
         if raw_text is None or not isinstance(raw_text, str):
-            return None, (jsonify({"error": f"Field '{field_name}' is required and must be a string."}), 400)
+            return None, _json_error(f"Field '{field_name}' is required and must be a string.", 400)
         if not raw_text.strip():
-            return None, (jsonify({"error": "Input text cannot be empty. Please provide text first."}), 400)
+            return None, _json_error("Input text cannot be empty. Please provide text first.", 400)
         if len(raw_text) > active_cfg.max_input_chars:
             return (
                 None,
-                (
-                    jsonify(
-                        {
-                            "error": f"Input exceeds maximum allowed length of {active_cfg.max_input_chars:,} characters."
-                        }
-                    ),
+                _json_error(
+                    f"Input exceeds maximum allowed length of {active_cfg.max_input_chars:,} characters.",
                     413,
                 ),
             )
         return raw_text, None
 
-    @app.get("/api/health")
-    def health() -> tuple[Any, int]:
-        providers = list_providers(active_cfg)
-        return (
-            jsonify(
-                {
-                    "status": "ok",
-                    "stages": {
-                        "noise_removal": True,
-                        "ai_json_generation": True,
-                        "multi_document_pdf": True,
-                        "image_ocr": True,
-                        "doc_library": True,
-                    },
-                    "default_provider": active_cfg.ai_provider,
-                    "any_ai_configured": any(p["configured"] for p in providers),
-                }
-            ),
-            200,
+    def _wants_plain_text(request: Request) -> bool:
+        if request.query_params.get("format") == "text":
+            return True
+        accept = (request.headers.get("accept") or "").lower()
+        return any(part.split(";")[0].strip() == "text/plain" for part in accept.split(","))
+
+    def _plain_text_response(text: str) -> Response:
+        return Response(content=text, media_type="text/plain; charset=utf-8")
+
+    def _pdf_download_response(file_path: Any, download_name: str, as_attachment: bool) -> FileResponse:
+        return FileResponse(
+            path=file_path,
+            media_type="application/pdf",
+            filename=download_name,
+            content_disposition_type="attachment" if as_attachment else "inline",
         )
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        providers = list_providers(active_cfg)
+        return {
+            "status": "ok",
+            "stages": {
+                "noise_removal": True,
+                "ai_json_generation": True,
+                "multi_document_pdf": True,
+                "image_ocr": True,
+                "doc_library": True,
+            },
+            "default_provider": active_cfg.ai_provider,
+            "any_ai_configured": any(p["configured"] for p in providers),
+        }
 
     # ------------------------------------------------------------------
     # DATASET: Inspect the editable JSON keyword dataset
     # ------------------------------------------------------------------
     @app.get("/api/dataset")
-    def dataset_endpoint() -> tuple[Any, int]:
+    def dataset_endpoint() -> Any:
         try:
             dataset = get_keyword_dataset()
-            return (
-                jsonify(
-                    {
-                        "summary": dataset.to_summary(),
-                        "dataset": get_raw_dataset_json(),
-                    }
-                ),
-                200,
-            )
+            return {
+                "summary": dataset.to_summary(),
+                "dataset": get_raw_dataset_json(),
+            }
         except Exception as exc:
             logger.exception("Failed to load keyword dataset")
-            return jsonify({"error": f"Failed to load keyword dataset: {exc}"}), 500
+            return _json_error(f"Failed to load keyword dataset: {exc}", 500)
 
     # ------------------------------------------------------------------
     # STAGE 1: Noise Removal Only (TEXT -> CLEANED PLAIN TEXT)
     # ------------------------------------------------------------------
     @app.post("/api/clean")
-    def clean_endpoint() -> Any:
-        content_type = (request.content_type or "").lower()
+    async def clean_endpoint(request: Request) -> Any:
+        content_type = (request.headers.get("content-type") or "").lower()
         if "text/plain" in content_type:
-            raw_input = request.get_data(as_text=True)
+            raw_input, body_err = await _read_text_body(request)
+            if body_err:
+                return body_err
             options_dict = None
         else:
-            data = request.get_json(silent=True)
-            if data is None or not isinstance(data, dict):
-                return jsonify({"error": "Invalid JSON request body."}), 400
+            data, data_err = await _read_json_dict(request)
+            if data_err:
+                return data_err
             raw_input = data.get("raw_text")
             options_dict = data.get("options")
 
@@ -161,41 +323,38 @@ def create_app(cfg: Config | None = None) -> Flask:
 
         options = CleaningOptions.from_dict(options_dict)
         try:
-            result = clean_ocr_text(raw_text, options=options)
+            result = await run_in_threadpool(partial(clean_ocr_text, raw_text, options=options))
         except Exception as exc:
             logger.exception("Error during OCR noise removal")
-            return jsonify({"error": f"Failed to clean OCR text: {exc}"}), 500
+            return _json_error(f"Failed to clean OCR text: {exc}", 500)
 
-        if request.args.get("format") == "text" or request.accept_mimetypes.best == "text/plain":
-            return Response(result["cleaned_text"], status=200, mimetype="text/plain; charset=utf-8")
+        if _wants_plain_text(request):
+            return _plain_text_response(result["cleaned_text"])
 
-        return jsonify(result), 200
+        return result
 
     # ------------------------------------------------------------------
     # STAGE 2: Separate Real AI Model Integration (CLEANED TEXT -> JSON)
     # ------------------------------------------------------------------
     @app.get("/api/ai/providers")
-    def ai_providers_endpoint() -> tuple[Any, int]:
-        return (
-            jsonify(
-                {
-                    "default_provider": active_cfg.ai_provider,
-                    "providers": list_providers(active_cfg),
-                }
-            ),
-            200,
-        )
+    def ai_providers_endpoint() -> dict[str, Any]:
+        return {
+            "default_provider": active_cfg.ai_provider,
+            "providers": list_providers(active_cfg),
+        }
 
     @app.post("/api/ai/analyze")
-    def ai_analyze_document_endpoint() -> tuple[Any, int]:
-        content_type = (request.content_type or "").lower()
+    async def ai_analyze_document_endpoint(request: Request) -> Any:
+        content_type = (request.headers.get("content-type") or "").lower()
         if "text/plain" in content_type:
-            raw_input = request.get_data(as_text=True)
-            requested_provider = request.args.get("provider")
+            raw_input, body_err = await _read_text_body(request)
+            if body_err:
+                return body_err
+            requested_provider = request.query_params.get("provider")
         else:
-            payload = request.get_json(silent=True)
-            if payload is None or not isinstance(payload, dict):
-                return jsonify({"error": "Invalid JSON request body."}), 400
+            payload, payload_err = await _read_json_dict(request)
+            if payload_err:
+                return payload_err
             raw_input = payload.get("text") if payload.get("text") is not None else payload.get("cleaned_text")
             requested_provider = payload.get("provider")
 
@@ -205,81 +364,36 @@ def create_app(cfg: Config | None = None) -> Flask:
 
         start = time.perf_counter()
         try:
-            provider = get_provider(requested_provider, cfg=active_cfg)
-            result = analyze_document_and_recommend(doc_text, provider)
+            provider = await run_in_threadpool(partial(get_provider, requested_provider, cfg=active_cfg))
+            result = await run_in_threadpool(partial(analyze_document_and_recommend, doc_text, provider))
         except UnreadableDocumentError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": "unreadable_document",
-                    }
-                ),
-                400,
-            )
-        except AIProviderNotConfiguredError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                        "required_env": exc.required_env,
-                    }
-                ),
-                exc.status_code,
-            )
-        except AIProviderError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                    }
-                ),
-                exc.status_code,
-            )
-        except InvalidJSONResponseError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": "invalid_json",
-                        "raw_response": (exc.raw_response or "")[:4000],
-                    }
-                ),
-                422,
-            )
+            return _json_error(str(exc), 400, error_type="unreadable_document")
+        except _AI_ERROR_TYPES:
+            raise
         except Exception as exc:
             logger.exception("Unexpected error during AI document analysis")
-            return jsonify({"error": f"Unexpected analysis error: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Unexpected analysis error: {exc}", 500, error_type="internal_error")
 
         elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
-        if request.args.get("format") == "text" or request.accept_mimetypes.best == "text/plain":
-            return Response(result["readable_text"], status=200, mimetype="text/plain; charset=utf-8")
+        if _wants_plain_text(request):
+            return _plain_text_response(result["readable_text"])
 
-        return (
-            jsonify(
-                {
-                    "analysis": result["analysis"],
-                    "readable_text": result["readable_text"],
-                    "chunks_processed": result["chunks_processed"],
-                    "provider": provider.name,
-                    "provider_name": provider.display_name,
-                    "model": result["model"],
-                    "input_char_count": len(doc_text),
-                    "processing_time_ms": elapsed_ms,
-                }
-            ),
-            200,
-        )
+        return {
+            "analysis": result["analysis"],
+            "readable_text": result["readable_text"],
+            "chunks_processed": result["chunks_processed"],
+            "provider": provider.name,
+            "provider_name": provider.display_name,
+            "model": result["model"],
+            "input_char_count": len(doc_text),
+            "processing_time_ms": elapsed_ms,
+        }
 
     @app.post("/api/ai/classify")
-    def ai_classify_endpoint() -> tuple[Any, int]:
-        payload = request.get_json(silent=True)
-        if payload is None or not isinstance(payload, dict):
-            return jsonify({"error": "Invalid JSON request body."}), 400
+    async def ai_classify_endpoint(request: Request) -> Any:
+        payload, payload_err = await _read_json_dict(request)
+        if payload_err:
+            return payload_err
 
         cleaned_text, err = _validate_text(payload.get("cleaned_text"), "cleaned_text")
         if err:
@@ -289,65 +403,30 @@ def create_app(cfg: Config | None = None) -> Flask:
         start = time.perf_counter()
 
         try:
-            provider = get_provider(requested_provider, cfg=active_cfg)
-            recommendation, model_used = classify_and_recommend_document(cleaned_text, provider)
-        except AIProviderNotConfiguredError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                        "required_env": exc.required_env,
-                    }
-                ),
-                exc.status_code,
+            provider = await run_in_threadpool(partial(get_provider, requested_provider, cfg=active_cfg))
+            recommendation, model_used = await run_in_threadpool(
+                partial(classify_and_recommend_document, cleaned_text, provider)
             )
-        except AIProviderError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                    }
-                ),
-                exc.status_code,
-            )
-        except InvalidJSONResponseError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": "invalid_json",
-                        "raw_response": (exc.raw_response or "")[:4000],
-                    }
-                ),
-                422,
-            )
+        except _AI_ERROR_TYPES:
+            raise
         except Exception as exc:
             logger.exception("Unexpected error during document classification")
-            return jsonify({"error": f"Unexpected classification error: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Unexpected classification error: {exc}", 500, error_type="internal_error")
 
         elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
-        return (
-            jsonify(
-                {
-                    "document_recommendation": recommendation,
-                    "provider": provider.name,
-                    "provider_name": provider.display_name,
-                    "model": model_used,
-                    "processing_time_ms": elapsed_ms,
-                }
-            ),
-            200,
-        )
+        return {
+            "document_recommendation": recommendation,
+            "provider": provider.name,
+            "provider_name": provider.display_name,
+            "model": model_used,
+            "processing_time_ms": elapsed_ms,
+        }
 
     @app.post("/api/ai/extract-json")
-    def ai_extract_json_endpoint() -> tuple[Any, int]:
-        payload = request.get_json(silent=True)
-        if payload is None or not isinstance(payload, dict):
-            return jsonify({"error": "Invalid JSON request body."}), 400
+    async def ai_extract_json_endpoint(request: Request) -> Any:
+        payload, payload_err = await _read_json_dict(request)
+        if payload_err:
+            return payload_err
 
         cleaned_text, err = _validate_text(payload.get("cleaned_text"), "cleaned_text")
         if err:
@@ -357,49 +436,14 @@ def create_app(cfg: Config | None = None) -> Flask:
         start = time.perf_counter()
 
         try:
-            provider = get_provider(requested_provider, cfg=active_cfg)
-            raw_ai_output, model_used = provider.generate_json(cleaned_text)
+            provider = await run_in_threadpool(partial(get_provider, requested_provider, cfg=active_cfg))
+            raw_ai_output, model_used = await run_in_threadpool(provider.generate_json, cleaned_text)
             validated_json = parse_ai_json_response(raw_ai_output)
-        except AIProviderNotConfiguredError as exc:
-            logger.info("AI provider not configured (%s): %s", exc.provider, exc)
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                        "required_env": exc.required_env,
-                    }
-                ),
-                exc.status_code,
-            )
-        except AIProviderError as exc:
-            logger.warning("AI provider error (%s): %s", exc.provider, exc)
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                    }
-                ),
-                exc.status_code,
-            )
-        except InvalidJSONResponseError as exc:
-            logger.warning("AI model returned invalid JSON: %s", exc)
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": "invalid_json",
-                        "raw_response": (exc.raw_response or "")[:4000],
-                    }
-                ),
-                422,
-            )
+        except _AI_ERROR_TYPES:
+            raise
         except Exception as exc:
             logger.exception("Unexpected error during AI JSON generation")
-            return jsonify({"error": f"Unexpected AI processing error: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Unexpected AI processing error: {exc}", 500, error_type="internal_error")
 
         elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
         extracted_data, recommendation = split_combined_ai_response(validated_json)
@@ -412,7 +456,7 @@ def create_app(cfg: Config | None = None) -> Flask:
             readable_text = ""
 
         # Allow callers to receive raw plain text directly when requested
-        if request.args.get("format") == "text" or request.accept_mimetypes.best == "text/plain":
+        if _wants_plain_text(request):
             if not readable_text and recommendation:
                 rec_text = (
                     f"Detected Document Type: {recommendation['detected_document_type']}\n"
@@ -420,88 +464,65 @@ def create_app(cfg: Config | None = None) -> Flask:
                     f"Recommended Supported Document: {recommendation['recommended_supported_document']}\n"
                     f"AI Analysis: {recommendation['reason']}"
                 )
-                return Response(rec_text, status=200, mimetype="text/plain; charset=utf-8")
-            return Response(readable_text, status=200, mimetype="text/plain; charset=utf-8")
+                return _plain_text_response(rec_text)
+            return _plain_text_response(readable_text)
 
-        return (
-            jsonify(
-                {
-                    "readable_text": readable_text,
-                    "document_recommendation": recommendation,
-                    "schema_validation": schema_info,
-                    "provider": provider.name,
-                    "provider_name": provider.display_name,
-                    "model": model_used,
-                    "input_char_count": len(cleaned_text),
-                    "processing_time_ms": elapsed_ms,
-                }
-            ),
-            200,
-        )
+        return {
+            "readable_text": readable_text,
+            "document_recommendation": recommendation,
+            "schema_validation": schema_info,
+            "provider": provider.name,
+            "provider_name": provider.display_name,
+            "model": model_used,
+            "input_char_count": len(cleaned_text),
+            "processing_time_ms": elapsed_ms,
+        }
 
     # ------------------------------------------------------------------
     # ADDITIVE: Multi-Document PDF & Image Upload / Analysis Endpoints
     # ------------------------------------------------------------------
-    def _parse_bool_form(value: str | None, default: bool = True) -> bool:
-        if value is None or not str(value).strip():
-            return default
-        return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-    def _safe_filename(raw_name: str | None, fallback: str) -> str:
-        name = os.path.basename((raw_name or "").strip())
-        return name if name else fallback
-
     @app.get("/api/upload/capabilities")
-    def upload_capabilities_endpoint() -> tuple[Any, int]:
+    def upload_capabilities_endpoint() -> dict[str, Any]:
         tess_ok, tess_status = is_local_tesseract_available()
         providers = list_providers(active_cfg)
         vision_capable = [
             {**p, "supports_vision_ocr": p["id"] in {"gemini", "openai_compatible"}}
             for p in providers
         ]
-        return (
-            jsonify(
-                {
-                    "supported_extensions": [".txt", ".pdf", ".jpg", ".jpeg", ".png"],
-                    "max_upload_mb": max_mb,
-                    "pdf_max_pages": active_cfg.pdf_max_pages,
-                    "pdf_ocr_dpi": active_cfg.pdf_ocr_dpi,
-                    "tesseract_available": tess_ok,
-                    "tesseract_status": tess_status,
-                    "providers": vision_capable,
-                }
-            ),
-            200,
-        )
+        return {
+            "supported_extensions": [".txt", ".pdf", ".jpg", ".jpeg", ".png"],
+            "max_upload_mb": max_mb,
+            "pdf_max_pages": active_cfg.pdf_max_pages,
+            "pdf_ocr_dpi": active_cfg.pdf_ocr_dpi,
+            "tesseract_available": tess_ok,
+            "tesseract_status": tess_status,
+            "providers": vision_capable,
+        }
 
     @app.post("/api/pdf/extract-text")
-    def pdf_extract_text_endpoint() -> tuple[Any, int]:
+    async def pdf_extract_text_endpoint(request: Request) -> Any:
         """Extract ordered page text from a single- or multi-document PDF (digital + scanned OCR)."""
-        uploaded = request.files.get("file")
-        if uploaded is None or not uploaded.filename:
-            return jsonify({"error": "Please upload a PDF file using the 'file' form field."}), 400
-        filename = _safe_filename(uploaded.filename, "uploaded.pdf")
-        if not filename.lower().endswith(".pdf"):
-            return jsonify({"error": "Invalid file type. Please upload a .pdf file.", "error_type": "invalid_file"}), 400
-
-        password = request.form.get("password") or None
-        requested_provider = request.form.get("provider") or None
-        pdf_bytes = uploaded.read()
+        form, filename, pdf_bytes, form_err = await _read_pdf_form(
+            request, invalid_extension_error_type="invalid_file"
+        )
+        if form_err:
+            return form_err
+        password = _form_str(form, "password") or None
+        requested_provider = _form_str(form, "provider") or None
 
         try:
-            provider = None
-            try:
-                provider = get_provider(requested_provider, cfg=active_cfg)
-            except AIProviderError:
-                provider = None
+            provider = await _optional_provider(requested_provider)
 
-            extraction = extract_pdf_pages(
-                pdf_bytes,
-                provider=provider,
-                password=password,
-                filename=filename,
-                ocr_dpi=active_cfg.pdf_ocr_dpi,
-                max_pages=active_cfg.pdf_max_pages,
+            extraction = await run_in_threadpool(
+                partial(
+                    extract_pdf_pages,
+                    pdf_bytes,
+                    provider=provider,
+                    password=password,
+                    filename=filename,
+                    ocr_dpi=active_cfg.pdf_ocr_dpi,
+                    max_pages=active_cfg.pdf_max_pages,
+                )
             )
 
             pages = extraction["pages"]
@@ -518,359 +539,265 @@ def create_app(cfg: Config | None = None) -> Flask:
 
             combined_text = "\n\n".join(blocks).strip()
             if not combined_text:
-                return (
-                    jsonify(
-                        {
-                            "error": "This PDF contains no readable text or extractable content.",
-                            "error_type": "empty_pdf",
-                        }
-                    ),
+                return _json_error(
+                    "This PDF contains no readable text or extractable content.",
                     400,
+                    error_type="empty_pdf",
                 )
 
-            return (
-                jsonify(
-                    {
-                        "filename": filename,
-                        "page_count": page_count,
-                        "text": combined_text,
-                        "digital_page_count": extraction["digital_page_count"],
-                        "ocr_page_count": extraction["ocr_page_count"],
-                        "mixed_page_count": extraction["mixed_page_count"],
-                        "unreadable_page_count": extraction["unreadable_page_count"],
-                        "ocr_engines_used": extraction["ocr_engines_used"],
-                        "warnings": extraction["warnings"],
-                    }
-                ),
-                200,
-            )
+            return {
+                "filename": filename,
+                "page_count": page_count,
+                "text": combined_text,
+                "digital_page_count": extraction["digital_page_count"],
+                "ocr_page_count": extraction["ocr_page_count"],
+                "mixed_page_count": extraction["mixed_page_count"],
+                "unreadable_page_count": extraction["unreadable_page_count"],
+                "ocr_engines_used": extraction["ocr_engines_used"],
+                "warnings": extraction["warnings"],
+            }
         except PDFProcessingError as exc:
-            return jsonify({"error": str(exc), "error_type": exc.error_type}), exc.status_code
+            return _json_error(str(exc), exc.status_code, error_type=exc.error_type)
         except Exception as exc:
             logger.exception("Unexpected error extracting text from PDF")
-            return jsonify({"error": f"Failed to extract PDF text: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Failed to extract PDF text: {exc}", 500, error_type="internal_error")
 
     @app.post("/api/pdf/inspect")
-    def pdf_inspect_endpoint() -> tuple[Any, int]:
-        uploaded = request.files.get("file")
-        if uploaded is None or not uploaded.filename:
-            return jsonify({"error": "Please upload a PDF file using the 'file' form field."}), 400
-        filename = _safe_filename(uploaded.filename, "uploaded.pdf")
-        if not filename.lower().endswith(".pdf"):
-            return jsonify({"error": "Invalid file type. Please upload a .pdf file."}), 400
-        password = request.form.get("password") or None
-        requested_provider = request.form.get("provider") or None
-        pdf_bytes = uploaded.read()
+    async def pdf_inspect_endpoint(request: Request) -> Any:
+        form, filename, pdf_bytes, form_err = await _read_pdf_form(request)
+        if form_err:
+            return form_err
+        password = _form_str(form, "password") or None
+        requested_provider = _form_str(form, "provider") or None
         try:
-            provider = None
-            try:
-                provider = get_provider(requested_provider, cfg=active_cfg)
-            except AIProviderError:
-                provider = None
-            result = inspect_pdf_documents(
-                pdf_bytes,
-                filename,
-                provider=provider,
-                password=password,
-                ocr_dpi=active_cfg.pdf_ocr_dpi,
-                max_pages=active_cfg.pdf_max_pages,
+            provider = await _optional_provider(requested_provider)
+            result = await run_in_threadpool(
+                partial(
+                    inspect_pdf_documents,
+                    pdf_bytes,
+                    filename,
+                    provider=provider,
+                    password=password,
+                    ocr_dpi=active_cfg.pdf_ocr_dpi,
+                    max_pages=active_cfg.pdf_max_pages,
+                )
             )
-            return jsonify(result), 200
+            return result
         except PDFProcessingError as exc:
-            return jsonify({"error": str(exc), "error_type": exc.error_type}), exc.status_code
+            return _json_error(str(exc), exc.status_code, error_type=exc.error_type)
         except Exception as exc:
             logger.exception("Unexpected error inspecting PDF")
-            return jsonify({"error": f"Failed to inspect PDF: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Failed to inspect PDF: {exc}", 500, error_type="internal_error")
 
     @app.post("/api/pdf/analyze")
-    def pdf_analyze_endpoint() -> tuple[Any, int]:
-        uploaded = request.files.get("file")
-        if uploaded is None or not uploaded.filename:
-            return jsonify({"error": "Please upload a PDF file using the 'file' form field."}), 400
-        filename = _safe_filename(uploaded.filename, "uploaded.pdf")
-        if not filename.lower().endswith(".pdf"):
-            return jsonify({"error": "Invalid file type. Please upload a .pdf file."}), 400
-        password = request.form.get("password") or None
-        requested_provider = request.form.get("provider") or None
-        run_cleaning = _parse_bool_form(request.form.get("clean_text"), default=True)
+    async def pdf_analyze_endpoint(request: Request) -> Any:
+        form, filename, pdf_bytes, form_err = await _read_pdf_form(request)
+        if form_err:
+            return form_err
+        password = _form_str(form, "password") or None
+        requested_provider = _form_str(form, "provider") or None
+        run_cleaning = _parse_bool_form(_form_str(form, "clean_text"), default=True)
         custom_segments = None
-        raw_segments = request.form.get("segments")
+        raw_segments = _form_str(form, "segments")
         if raw_segments and raw_segments.strip():
             try:
                 parsed = json.loads(raw_segments)
                 if not isinstance(parsed, list):
-                    return jsonify({"error": "Field 'segments' must be a JSON array."}), 400
+                    return _json_error("Field 'segments' must be a JSON array.", 400)
                 custom_segments = parsed
             except json.JSONDecodeError as exc:
-                return jsonify({"error": f"Invalid JSON in 'segments': {exc.msg}"}), 400
-        pdf_bytes = uploaded.read()
+                return _json_error(f"Invalid JSON in 'segments': {exc.msg}", 400)
         try:
-            provider = get_provider(requested_provider, cfg=active_cfg)
-            result = analyze_pdf_documents(
-                pdf_bytes,
-                filename,
-                provider,
-                password=password,
-                custom_segments=custom_segments,
-                run_cleaning=run_cleaning,
-                ocr_dpi=active_cfg.pdf_ocr_dpi,
-                max_pages=active_cfg.pdf_max_pages,
-                max_workers=active_cfg.multi_doc_max_workers,
-                save_to_library=_parse_bool_form(request.form.get("save_to_library"), default=True),
-                library_dir=active_cfg.doc_library_dir,
+            provider = await run_in_threadpool(partial(get_provider, requested_provider, cfg=active_cfg))
+            result = await run_in_threadpool(
+                partial(
+                    analyze_pdf_documents,
+                    pdf_bytes,
+                    filename,
+                    provider,
+                    password=password,
+                    custom_segments=custom_segments,
+                    run_cleaning=run_cleaning,
+                    ocr_dpi=active_cfg.pdf_ocr_dpi,
+                    max_pages=active_cfg.pdf_max_pages,
+                    max_workers=active_cfg.multi_doc_max_workers,
+                    save_to_library=_parse_bool_form(_form_str(form, "save_to_library"), default=True),
+                    library_dir=active_cfg.doc_library_dir,
+                )
             )
-            return jsonify(result), 200
+            return result
         except PDFProcessingError as exc:
-            return jsonify({"error": str(exc), "error_type": exc.error_type}), exc.status_code
-        except AIProviderNotConfiguredError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                        "required_env": exc.required_env,
-                    }
-                ),
-                exc.status_code,
-            )
-        except AIProviderError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                    }
-                ),
-                exc.status_code,
-            )
+            return _json_error(str(exc), exc.status_code, error_type=exc.error_type)
+        except _AI_ERROR_TYPES:
+            raise
         except Exception as exc:
             logger.exception("Unexpected error analyzing multi-document PDF")
-            return jsonify({"error": f"Failed to analyze PDF: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Failed to analyze PDF: {exc}", 500, error_type="internal_error")
 
     @app.post("/api/pdf/reanalyze-boundaries")
-    def pdf_reanalyze_boundaries_endpoint() -> tuple[Any, int]:
-        payload = request.get_json(silent=True)
-        if payload is None or not isinstance(payload, dict):
-            return jsonify({"error": "Invalid JSON request body."}), 400
+    async def pdf_reanalyze_boundaries_endpoint(request: Request) -> Any:
+        payload, payload_err = await _read_json_dict(request)
+        if payload_err:
+            return payload_err
         pages = payload.get("pages")
         segments = payload.get("segments")
         filename = _safe_filename(payload.get("filename"), "uploaded.pdf")
         requested_provider = payload.get("provider")
         run_cleaning = bool(payload.get("clean_text", True))
         if not isinstance(pages, list) or not pages:
-            return jsonify({"error": "Field 'pages' must be a non-empty list of extracted PDF pages."}), 400
+            return _json_error("Field 'pages' must be a non-empty list of extracted PDF pages.", 400)
         if not isinstance(segments, list) or not segments:
-            return jsonify({"error": "Field 'segments' must be a non-empty list of document boundaries."}), 400
+            return _json_error("Field 'segments' must be a non-empty list of document boundaries.", 400)
         try:
-            provider = get_provider(requested_provider, cfg=active_cfg)
-            result = reanalyze_pdf_with_segments(
-                pages,
-                segments,
-                filename,
-                provider,
-                run_cleaning=run_cleaning,
-                max_workers=active_cfg.multi_doc_max_workers,
+            provider = await run_in_threadpool(partial(get_provider, requested_provider, cfg=active_cfg))
+            result = await run_in_threadpool(
+                partial(
+                    reanalyze_pdf_with_segments,
+                    pages,
+                    segments,
+                    filename,
+                    provider,
+                    run_cleaning=run_cleaning,
+                    max_workers=active_cfg.multi_doc_max_workers,
+                )
             )
-            return jsonify(result), 200
-        except AIProviderNotConfiguredError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                        "required_env": exc.required_env,
-                    }
-                ),
-                exc.status_code,
-            )
-        except AIProviderError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                    }
-                ),
-                exc.status_code,
-            )
+            return result
+        except _AI_ERROR_TYPES:
+            raise
         except Exception as exc:
             logger.exception("Unexpected error re-analyzing PDF with custom boundaries")
-            return jsonify({"error": f"Failed to re-analyze PDF: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Failed to re-analyze PDF: {exc}", 500, error_type="internal_error")
 
     @app.post("/api/image/analyze")
-    def image_analyze_endpoint() -> tuple[Any, int]:
-        uploaded = request.files.get("file")
-        if uploaded is None or not uploaded.filename:
-            return jsonify({"error": "Please upload an image file (JPG, JPEG, or PNG) using the 'file' form field."}), 400
+    async def image_analyze_endpoint(request: Request) -> Any:
+        form, form_err = await _read_form(request)
+        if form_err:
+            return form_err
+        uploaded = form.get("file")
+        if uploaded is None or not getattr(uploaded, "filename", None):
+            return _json_error(
+                "Please upload an image file (JPG, JPEG, or PNG) using the 'file' form field.", 400
+            )
         filename = _safe_filename(uploaded.filename, "uploaded_image.png")
         ext = os.path.splitext(filename)[1].lower()
         if ext not in SUPPORTED_IMAGE_EXTENSIONS:
-            return (
-                jsonify(
-                    {
-                        "error": f"Unsupported image extension '{ext or 'none'}'. Please upload JPG, JPEG, or PNG.",
-                        "error_type": "unsupported_image_format",
-                    }
-                ),
+            return _json_error(
+                f"Unsupported image extension '{ext or 'none'}'. Please upload JPG, JPEG, or PNG.",
                 400,
+                error_type="unsupported_image_format",
             )
-        requested_provider = request.form.get("provider") or None
-        run_cleaning = _parse_bool_form(request.form.get("clean_text"), default=True)
-        image_bytes = uploaded.read()
+        requested_provider = _form_str(form, "provider") or None
+        run_cleaning = _parse_bool_form(_form_str(form, "clean_text"), default=True)
+        image_bytes = await _read_upload(uploaded)
+        if len(image_bytes) > max_bytes:
+            return _json_error(f"Request payload is too large (max {max_mb} MB).", 413)
         try:
-            provider = get_provider(requested_provider, cfg=active_cfg)
-            result = analyze_image_document(
-                image_bytes,
-                filename,
-                provider,
-                run_cleaning=run_cleaning,
+            provider = await run_in_threadpool(partial(get_provider, requested_provider, cfg=active_cfg))
+            result = await run_in_threadpool(
+                partial(analyze_image_document, image_bytes, filename, provider, run_cleaning=run_cleaning)
             )
-            return jsonify(result), 200
+            return result
         except (ImageValidationError, OCRUnavailableError) as exc:
-            return jsonify({"error": str(exc), "error_type": exc.error_type}), exc.status_code
-        except AIProviderNotConfiguredError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                        "required_env": exc.required_env,
-                    }
-                ),
-                exc.status_code,
-            )
-        except AIProviderError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": str(exc),
-                        "error_type": exc.error_type,
-                        "provider": exc.provider,
-                    }
-                ),
-                exc.status_code,
-            )
+            return _json_error(str(exc), exc.status_code, error_type=exc.error_type)
+        except _AI_ERROR_TYPES:
+            raise
         except Exception as exc:
             logger.exception("Unexpected error analyzing uploaded image")
-            return jsonify({"error": f"Failed to analyze image: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Failed to analyze image: {exc}", 500, error_type="internal_error")
 
     # ------------------------------------------------------------------
     # ADDITIVE: Doc Library Endpoints (individual generated PDFs)
     # ------------------------------------------------------------------
     @app.get("/api/library/documents")
-    def library_list_endpoint() -> tuple[Any, int]:
-        search = request.args.get("search") or None
-        source_sha256 = request.args.get("source_sha256") or None
+    def library_list_endpoint(search: str | None = None, source_sha256: str | None = None) -> dict[str, Any]:
         docs = list_library_documents(
             base_dir=active_cfg.doc_library_dir,
-            search=search,
-            original_pdf_sha256=source_sha256,
+            search=search or None,
+            original_pdf_sha256=source_sha256 or None,
         )
-        return jsonify({"documents": docs, "total": len(docs)}), 200
+        return {"documents": docs, "total": len(docs)}
 
-    @app.get("/api/library/documents/<doc_id>")
-    def library_detail_endpoint(doc_id: str) -> tuple[Any, int]:
+    @app.get("/api/library/documents/{doc_id}")
+    def library_detail_endpoint(doc_id: str) -> Any:
         doc = get_library_document(doc_id, base_dir=active_cfg.doc_library_dir)
         if not doc:
-            return jsonify({"error": "Document not found in Doc Library."}), 404
-        return jsonify({"document": doc}), 200
+            return _json_error("Document not found in Doc Library.", 404)
+        return {"document": doc}
 
-    @app.get("/api/library/documents/<doc_id>/file")
-    def library_file_endpoint(doc_id: str) -> Any:
+    @app.get("/api/library/documents/{doc_id}/file")
+    def library_file_endpoint(doc_id: str, request: Request) -> Any:
         resolved = resolve_library_file_path(doc_id, base_dir=active_cfg.doc_library_dir)
         if not resolved:
-            return jsonify({"error": "PDF file not found in Doc Library."}), 404
+            return _json_error("PDF file not found in Doc Library.", 404)
         file_path, download_name = resolved
-        as_attachment = request.args.get("download") in {"1", "true", "yes"}
-        return send_file(
-            file_path,
-            mimetype="application/pdf",
-            as_attachment=as_attachment,
-            download_name=download_name,
-        )
+        as_attachment = request.query_params.get("download") in {"1", "true", "yes"}
+        return _pdf_download_response(file_path, download_name, as_attachment)
 
-    @app.get("/api/library/originals/<sha256>/file")
-    def library_original_file_endpoint(sha256: str) -> Any:
+    @app.get("/api/library/originals/{sha256}/file")
+    def library_original_file_endpoint(sha256: str, request: Request) -> Any:
         resolved = resolve_original_pdf_path(sha256, base_dir=active_cfg.doc_library_dir)
         if not resolved:
-            return jsonify({"error": "Original uploaded PDF not found in Doc Library."}), 404
+            return _json_error("Original uploaded PDF not found in Doc Library.", 404)
         file_path, download_name = resolved
-        as_attachment = request.args.get("download") in {"1", "true", "yes"}
-        return send_file(
-            file_path,
-            mimetype="application/pdf",
-            as_attachment=as_attachment,
-            download_name=download_name,
-        )
+        as_attachment = request.query_params.get("download") in {"1", "true", "yes"}
+        return _pdf_download_response(file_path, download_name, as_attachment)
 
     @app.post("/api/export/results-pdf")
-    def export_results_pdf_endpoint() -> Any:
+    async def export_results_pdf_endpoint(request: Request) -> Any:
         """Export the already-displayed processed result cards into ONE PDF (optionally saving to Doc Library)."""
-        payload = request.get_json(silent=True)
-        if payload is None or not isinstance(payload, dict):
-            return jsonify({"error": "Invalid JSON request body."}), 400
+        payload, payload_err = await _read_json_dict(request)
+        if payload_err:
+            return payload_err
 
         filename = _safe_filename(payload.get("filename"), "analysis-results")
         documents = payload.get("documents")
-        save_to_library = bool(payload.get("save_to_library")) or request.args.get("save_to_library") in {"1", "true", "yes"}
+        save_to_library = bool(payload.get("save_to_library")) or request.query_params.get(
+            "save_to_library"
+        ) in {"1", "true", "yes"}
         if not isinstance(documents, list) or not documents:
-            return jsonify({"error": "Field 'documents' must be a non-empty list of processed results."}), 400
+            return _json_error("Field 'documents' must be a non-empty list of processed results.", 400)
 
         try:
-            pdf_bytes = generate_results_export_pdf_bytes(filename=filename, documents=documents)
+            pdf_bytes = await run_in_threadpool(
+                partial(generate_results_export_pdf_bytes, filename=filename, documents=documents)
+            )
             if save_to_library:
-                saved = save_exported_results_pdf_to_library(
-                    pdf_bytes,
-                    filename,
-                    documents,
-                    base_dir=active_cfg.doc_library_dir,
+                saved = await run_in_threadpool(
+                    partial(
+                        save_exported_results_pdf_to_library,
+                        pdf_bytes,
+                        filename,
+                        documents,
+                        base_dir=active_cfg.doc_library_dir,
+                    )
                 )
-                return (
-                    jsonify(
-                        {
-                            "saved": True,
-                            "deduplicated": saved["deduplicated"],
-                            "document": saved["document"],
-                            "download_url": saved["document"]["download_url"],
-                            "view_url": saved["document"]["view_url"],
-                        }
-                    ),
-                    200,
-                )
+                return {
+                    "saved": True,
+                    "deduplicated": saved["deduplicated"],
+                    "document": saved["document"],
+                    "download_url": saved["document"]["download_url"],
+                    "view_url": saved["document"]["view_url"],
+                }
 
             stem = os.path.splitext(filename)[0] or "analysis"
             download_name = f"{stem}-analysis-results.pdf"
-            return send_file(
-                io.BytesIO(pdf_bytes),
-                mimetype="application/pdf",
-                as_attachment=True,
-                download_name=download_name,
+            return Response(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                headers=_attachment_headers(download_name),
             )
         except ValueError as exc:
-            return jsonify({"error": str(exc), "error_type": "invalid_request"}), 400
+            return _json_error(str(exc), 400, error_type="invalid_request")
         except Exception as exc:
             logger.exception("Unexpected error exporting analysis results PDF")
-            return jsonify({"error": f"Failed to export PDF: {exc}", "error_type": "internal_error"}), 500
+            return _json_error(f"Failed to export PDF: {exc}", 500, error_type="internal_error")
 
-    @app.delete("/api/library/documents/<doc_id>")
-    def library_delete_endpoint(doc_id: str) -> tuple[Any, int]:
+    @app.delete("/api/library/documents/{doc_id}")
+    def library_delete_endpoint(doc_id: str) -> Any:
         deleted = delete_library_document(doc_id, base_dir=active_cfg.doc_library_dir)
         if not deleted:
-            return jsonify({"error": "Document not found in Doc Library."}), 404
-        return jsonify({"deleted": True, "id": doc_id}), 200
-
-    @app.errorhandler(413)
-    def handle_too_large(_err: Any) -> tuple[Any, int]:
-        return jsonify({"error": f"Request payload is too large (max {max_mb} MB)."}), 413
-
-    @app.errorhandler(404)
-    def handle_not_found(_err: Any) -> tuple[Any, int]:
-        return jsonify({"error": "API endpoint not found."}), 404
+            return _json_error("Document not found in Doc Library.", 404)
+        return {"deleted": True, "id": doc_id}
 
     return app
 
@@ -878,28 +805,27 @@ def create_app(cfg: Config | None = None) -> Flask:
 app = create_app()
 
 if __name__ == "__main__":
-    host = default_config.flask_host
-    port = default_config.flask_port
+    import uvicorn
 
-    # Prevent silent double-binding on Windows (SO_REUSEADDR) where a stale Flask server
+    host = default_config.api_host
+    port = default_config.api_port
+
+    # Prevent silent double-binding on Windows (SO_REUSEADDR) where a stale server
     # from another directory or environment can intercept requests on the same port.
-    import os
-
-    if os.environ.get("WERKZEUG_RUN_MAIN") != "true":
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.settimeout(0.5)
-            if probe.connect_ex((host, port)) == 0:
-                logger.error(
-                    "Port %s on %s is already in use by another process! "
-                    "Stop the existing Flask process before starting this server so requests reach this project.",
-                    port,
-                    host,
-                )
-                sys.exit(1)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        if probe.connect_ex((host, port)) == 0:
+            logger.error(
+                "Port %s on %s is already in use by another process! "
+                "Stop the existing server process before starting this server so requests reach this project.",
+                port,
+                host,
+            )
+            sys.exit(1)
 
     _startup_providers = {p["id"]: p for p in list_providers(default_config)}
     _gem = _startup_providers.get("gemini", {})
-    logger.info("Starting Flask backend from %s", Path(__file__).resolve().parent)
+    logger.info("Starting FastAPI backend from %s", Path(__file__).resolve().parent)
     logger.info("Python executable: %s", sys.executable)
     logger.info(
         "Default AI provider: %s | Gemini configured: %s (%s)",
@@ -907,4 +833,10 @@ if __name__ == "__main__":
         _gem.get("configured", False),
         _gem.get("status", "unknown"),
     )
-    app.run(host=host, port=port, debug=default_config.flask_debug)
+    uvicorn.run(
+        "app:app",
+        host=host,
+        port=port,
+        reload=default_config.api_reload,
+        log_level="info",
+    )

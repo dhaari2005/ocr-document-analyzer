@@ -4,6 +4,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app import create_app
 from config import Config
@@ -17,9 +18,8 @@ from services.document_analyzer import (
 
 @pytest.fixture
 def client():
-    app = create_app(Config(ai_provider="gemini", gemini_api_key="test-key", flask_debug=False))
-    app.config["TESTING"] = True
-    with app.test_client() as c:
+    app = create_app(Config(ai_provider="gemini", gemini_api_key="test-key", api_reload=False))
+    with TestClient(app) as c:
         yield c
 
 
@@ -114,7 +114,7 @@ def test_analyze_endpoint_all_six_document_types(
         res = client.post("/api/ai/analyze", json={"text": sample_text})
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["analysis"]["detected_document_type"] == doc_type
     assert body["chunks_processed"] == 1
     assert len(body["analysis"]["required_supporting_documents"]) == len(required_docs)
@@ -191,7 +191,7 @@ def test_unreadable_and_empty_documents_return_400(client):
 
     res_garbage = client.post("/api/ai/analyze", json={"text": "=== ||| *** ~~~ ###"})
     assert res_garbage.status_code == 400
-    assert res_garbage.get_json()["error_type"] == "unreadable_document"
+    assert res_garbage.json()["error_type"] == "unreadable_document"
 
 
 def test_analyze_plain_text_format_response(client):
@@ -222,7 +222,7 @@ def test_analyze_plain_text_format_response(client):
         res = client.post("/api/ai/analyze?format=text", json={"text": "RESUME of Priya Nair with 6 years Python."})
 
     assert res.status_code == 200
-    assert res.mimetype == "text/plain"
-    text = res.get_data(as_text=True)
+    assert res.headers["content-type"].startswith("text/plain")
+    text = res.text
     assert "Detected Document Type: Resume" in text
     assert "Educational Certificates" in text

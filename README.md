@@ -1,45 +1,109 @@
-# OCR Text Noise Removal & AI JSON Generation
+# OCR Deed Processing — Vite + FastAPI
 
-A two-stage **React (Vite) + Python (Flask)** application with strict separation of responsibilities:
+A two-tier **React (Vite) + Python (FastAPI / Uvicorn)** application for Indian property-deed OCR processing with strict separation of responsibilities:
 
 ```text
-OCR Raw Text
+OCR Raw Text / PDF / Image
     ↓
-Stage 1: Noise Removal Component (OcrTextCleaner.jsx / POST /api/clean)
+Stage 1: Noise Removal  (OcrTextCleaner.jsx / POST /api/clean)
     ↓
 Cleaned Plain Text  (no summarization, no JSON conversion)
     ↓
-Stage 2: Separate Real AI Model (AiJsonOutputSection.jsx / POST /api/ai/extract-json)
+Stage 2: Real AI Model  (POST /api/ai/extract-json, /api/ai/analyze, /api/ai/classify)
     ↓
-Validated AI-Generated JSON Output  (no hardcoded or mock JSON)
+Validated AI Output → human-readable plain text / analysis (no raw JSON shown)
 ```
 
-## Stage 1 — Noise Removal Only
+## Features
 
-- **Input:** Plain OCR text (paste, upload `.txt`, or pass `initialRawText` from an existing OCR module).
-- **Removes:** Irrelevant Hindi/Devanagari boilerplate, unnecessary & repeated headers/footers, page numbers, unwanted symbols/OCR noise, scan watermarks, duplicate lines/paragraphs, and stray formatting.
+### Stage 1 — Noise Removal Only
+- **Input:** Plain OCR text (paste, upload `.txt`, or PDF/image extraction).
+- **Removes:** Irrelevant Hindi/Devanagari boilerplate, repeated headers/footers, page numbers, unwanted symbols, watermarks, duplicate lines/paragraphs, stray formatting — all driven by the editable dataset `backend/data/unwanted_keywords.json` (hot-reloaded on file change).
 - **Preserves verbatim:** Names, dates, addresses, registration/certificate numbers, property details, amounts, and legal clauses.
-- **Output:** Editable **cleaned plain text only** (with before/after character counts, removed-sample audit drawer, copy text, and `.txt` download).
+- **Output:** Editable cleaned plain text with before/after counts, removed-sample audit, copy, and `.txt` download.
 
-## Stage 2 — Real AI Model JSON Generation
+### Stage 2 — Real AI Model Processing
+- **Google Gemini API** (`AI_PROVIDER=gemini`) with retry/backoff and fallback models.
+- **OpenAI-Compatible API** (`AI_PROVIDER=openai_compatible` — OpenAI, Groq, OpenRouter, Ollama, vLLM, etc.).
+- **Custom HTTP AI API** (`AI_PROVIDER=custom_api`).
+- Strict JSON parsing/validation (`services/json_validator.py`); invalid responses return `422` with a raw preview.
+- No hardcoded JSON and no mock responses: missing credentials return `400` (`error_type: "not_configured"`) with required env vars.
+- Document classification (Sale Deed / Gift Deed) and rejection of unsupported document types without forced extraction.
 
-- Sends the cleaned plain text (including any manual edits) to a **real configured AI model** via Flask:
-  - **Google Gemini API** (`AI_PROVIDER=gemini`)
-  - **OpenAI-Compatible API** (`AI_PROVIDER=openai_compatible` — OpenAI, Groq, OpenRouter, Ollama, vLLM, etc.)
-  - **Existing Custom HTTP AI API** (`AI_PROVIDER=custom_api`)
-- **No hardcoded JSON and no mock responses.** If credentials are missing, both the backend (`400`, `error_type: "not_configured"`) and UI clearly display which variables must be configured in `backend/.env`.
-- Strictly validates the actual AI response (`services/json_validator.py`) and handles API errors, timeouts, and invalid JSON (`422` with raw response preview).
-- Prompt strictly forbids summarizing or inventing missing fields (`null` / `[]` for absent values).
+### Multi-Document PDF, Image Upload & Doc Library
+- Digital PDF text extraction via PyMuPDF; scanned/mixed PDFs use OCR (local Tesseract or vision-capable AI).
+- Automatic multi-document boundary detection with manual re-analysis (`/api/pdf/reanalyze-boundaries`).
+- Single image upload OCR + analysis (`.jpg`, `.jpeg`, `.png`).
+- AI document understanding with Required / Recommended / Optional supporting-document suggestions.
+- Persistent local Doc Library (`backend/data/doc_library/`): one processed PDF per detected document, original uploads preserved, search/view/download/delete, deduplicated saves.
+- Export already-displayed results into one readable PDF (`/api/export/results-pdf`).
 
-## Setup & Configuration
+## Project Structure
 
-### 1. Configure a Real AI Provider in `backend/.env`
+```text
+backend/
+  app.py                 FastAPI app factory + all routes
+  config.py              env-driven Config dataclass
+  ai_service/            gemini, openai_compatible, custom_api providers
+  services/              cleaning, PDF/OCR, splitting, analysis, PDF generation, doc library
+  data/                  unwanted_keywords.json (+ doc_library/ at runtime)
+  tests/                 pytest suite
+frontend/
+  src/                   React components + API client
+  vite.config.js         dev server on :5173 with /api proxy → :5000
+```
+
+## Setup & Run
+
+### 1. Backend (FastAPI)
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
+Copy-Item .env.example .env
+# Edit backend/.env and configure your AI provider + credentials
+```
+
+Run the server:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 5000 --reload
+```
+
+Or simply:
+
+```powershell
+.\.venv\Scripts\python.exe app.py
+```
+
+Interactive API docs: `http://127.0.0.1:5000/docs`.
+
+### 2. Frontend (React + Vite)
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173` (the Vite dev server proxies `/api` to `127.0.0.1:5000`).
+
+## AI Provider Configuration (`backend/.env`)
 
 ```env
+# Server
+API_HOST=127.0.0.1
+API_PORT=5000
+API_RELOAD=true
+CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+
 # Option A: Google Gemini
 AI_PROVIDER=gemini
 GEMINI_API_KEY=your-real-gemini-api-key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_FALLBACK_MODELS=gemini-3.1-flash-lite
 
 # Option B: OpenAI-Compatible (OpenAI, Groq, OpenRouter, Ollama, vLLM)
 # AI_PROVIDER=openai_compatible
@@ -54,34 +118,37 @@ GEMINI_MODEL=gemini-2.5-flash
 # AI_API_RESPONSE_PATH=data.result
 ```
 
-### 2. Start Backend & Frontend
-
-**Terminal 1 — Flask Backend:**
-```powershell
-cd D:\ocr\backend
-.\.venv\Scripts\python.exe app.py
-```
-
-**Terminal 2 — React + Vite Frontend:**
-```powershell
-cd D:\ocr\frontend
-npm run dev
-```
-
-Open `http://localhost:5173`.
+Legacy `FLASK_HOST`, `FLASK_PORT`, and `FLASK_DEBUG` variables are still accepted as fallbacks.
 
 ## API Endpoints
 
-| Stage | Method | Endpoint | Purpose |
+| Group | Method | Endpoint | Purpose |
 |-------|--------|----------|---------|
-| Health | `GET` | `/api/health` | Status and whether any real AI provider is configured |
-| Stage 1 | `POST` | `/api/clean` | Plain OCR text → cleaned plain text (`?format=text` or `Accept: text/plain` returns raw text) |
-| Stage 2 | `GET` | `/api/ai/providers` | Lists real AI providers and credential configuration status |
-| Stage 2 | `POST` | `/api/ai/extract-json` | Cleaned plain text → actual AI model → validated JSON |
+| Health | `GET` | `/api/health` | Status and AI provider configuration check |
+| Dataset | `GET` | `/api/dataset` | Keyword dataset summary + raw JSON |
+| Stage 1 | `POST` | `/api/clean` | OCR text → cleaned plain text (`?format=text` or `Accept: text/plain` returns raw text) |
+| Stage 2 | `GET` | `/api/ai/providers` | Lists real AI providers and credential status |
+| Stage 2 | `POST` | `/api/ai/extract-json` | Cleaned text → AI extraction → readable plain text |
+| Stage 2 | `POST` | `/api/ai/analyze` | Document understanding + supporting-doc recommendations |
+| Stage 2 | `POST` | `/api/ai/classify` | Document type detection (Sale/Gift Deed or unsupported) |
+| Upload | `GET` | `/api/upload/capabilities` | Supported files, upload limits, OCR providers |
+| Upload | `POST` | `/api/pdf/extract-text` | PDF page-wise text extraction (digital + OCR) |
+| Upload | `POST` | `/api/pdf/inspect` | Inspect PDF pages and document boundaries |
+| Upload | `POST` | `/api/pdf/analyze` | Multi-document PDF analysis + per-document PDFs |
+| Upload | `POST` | `/api/pdf/reanalyze-boundaries` | Re-analyze with manual page boundaries |
+| Upload | `POST` | `/api/image/analyze` | Single JPG/PNG/JPEG OCR + analysis |
+| Library | `GET` | `/api/library/documents` | List / search Doc Library entries |
+| Library | `GET` | `/api/library/documents/<doc_id>` | Document metadata |
+| Library | `GET` | `/api/library/documents/<doc_id>/file` | View/download processed PDF |
+| Library | `GET` | `/api/library/originals/<sha256>/file` | View/download original upload |
+| Library | `DELETE` | `/api/library/documents/<doc_id>` | Delete processed document |
+| Export | `POST` | `/api/export/results-pdf` | Export displayed results into one PDF (optionally save to library) |
 
 ## Tests
 
 ```powershell
-cd D:\ocr\backend
-.\.venv\Scripts\pytest.exe -v
+cd backend
+.\.venv\Scripts\python.exe -m pytest -v
 ```
+
+OCR notes: local Tesseract is optional; when unavailable, vision-capable AI providers handle scanned pages/images.

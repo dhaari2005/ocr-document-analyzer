@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pymupdf
 import pytest
+from fastapi.testclient import TestClient
 
 from app import create_app
 from config import Config
@@ -28,12 +29,11 @@ def client(tmp_path):
         Config(
             ai_provider="gemini",
             gemini_api_key="test-key",
-            flask_debug=False,
+            api_reload=False,
             doc_library_dir=str(tmp_path / "lib"),
         )
     )
-    app.config["TESTING"] = True
-    with app.test_client() as c:
+    with TestClient(app) as c:
         yield c
 
 
@@ -96,16 +96,16 @@ def test_export_results_pdf_5_docs_exact_ui_fields_no_raw_text_no_ai_calls(clien
         mock_get_provider.assert_not_called()
 
     assert res.status_code == 200
-    assert res.mimetype == "application/pdf"
+    assert res.headers["content-type"].startswith("application/pdf")
     assert "attachment" in (res.headers.get("Content-Disposition") or "").lower()
     assert "Property_Documents-analysis-results.pdf" in (res.headers.get("Content-Disposition") or "")
-    assert res.data.startswith(b"%PDF")
+    assert res.content.startswith(b"%PDF")
 
-    doc = pymupdf.open(stream=res.data, filetype="pdf")
+    doc = pymupdf.open(stream=res.content, filetype="pdf")
     assert doc.page_count >= 5
     doc.close()
 
-    text = _pdf_text(res.data)
+    text = _pdf_text(res.content)
     assert "Uploaded File: Property_Documents.pdf" in text
     assert "Detected Documents: 5" in text
 
@@ -195,16 +195,16 @@ def test_export_results_pdf_save_to_library_deduplicates(client):
         json={"filename": "Bundle.pdf", "documents": docs, "save_to_library": True},
     )
     assert r1.status_code == 200
-    j1 = r1.get_json()
+    j1 = r1.json()
     assert j1["saved"] is True and j1["deduplicated"] is False
     doc_id = j1["document"]["id"]
     assert client.get(f"/api/library/documents/{doc_id}/file").status_code == 200
-    assert client.get("/api/library/documents").get_json()["total"] == 1
+    assert client.get("/api/library/documents").json()["total"] == 1
 
     # Repeating the exact same save must deduplicate cleanly (still 1 entry!)
     r2 = client.post(
         "/api/export/results-pdf",
         json={"filename": "Bundle.pdf", "documents": docs, "save_to_library": True},
     )
-    assert r2.status_code == 200 and r2.get_json()["deduplicated"] is True
-    assert client.get("/api/library/documents").get_json()["total"] == 1
+    assert r2.status_code == 200 and r2.json()["deduplicated"] is True
+    assert client.get("/api/library/documents").json()["total"] == 1

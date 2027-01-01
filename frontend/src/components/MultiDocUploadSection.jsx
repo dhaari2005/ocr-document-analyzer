@@ -1136,7 +1136,7 @@ export default function MultiDocUploadSection({
               <div className="alert-title">Credentials Required for {activeProvider.name}</div>
               <div>
                 {activeProvider.status} Configure credentials in <code>backend/.env</code> and
-                restart Flask to enable AI boundary detection, OCR (for scans/images), and
+                restart FastAPI to enable AI boundary detection, OCR (for scans/images), and
                 per-document analysis.
               </div>
               {Array.isArray(activeProvider.required_env) &&

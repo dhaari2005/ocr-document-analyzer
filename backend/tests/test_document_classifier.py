@@ -4,6 +4,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 
 from ai_service.base import GIFT_DEED_SCHEMA, SALE_DEED_SCHEMA, build_extraction_with_classification_prompt
 from app import create_app
@@ -19,9 +20,8 @@ from services.document_classifier import (
 
 @pytest.fixture
 def client():
-    app = create_app(Config(ai_provider="gemini", gemini_api_key="test-key", flask_debug=False))
-    app.config["TESTING"] = True
-    with app.test_client() as c:
+    app = create_app(Config(ai_provider="gemini", gemini_api_key="test-key", api_reload=False))
+    with TestClient(app) as c:
         yield c
 
 
@@ -50,7 +50,7 @@ def test_sale_deed_detection_recommendation_and_unchanged_readable_text(client):
         res = client.post("/api/ai/extract-json", json={"cleaned_text": "SALE DEED full text..."})
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     rec = body["document_recommendation"]
     assert rec["detected_document_type"] == "Sale Deed"
     assert rec["support_status"] == STATUS_SUPPORTED
@@ -92,7 +92,7 @@ def test_gift_deed_detection_recommendation_and_unchanged_readable_text(client):
         res = client.post("/api/ai/extract-json", json={"cleaned_text": "GIFT DEED full text..."})
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     rec = body["document_recommendation"]
     assert rec["detected_document_type"] == "Gift Deed"
     assert rec["support_status"] == STATUS_SUPPORTED
@@ -133,7 +133,7 @@ def test_rental_agreement_marked_unsupported_with_no_forced_recommendation(clien
         res = client.post("/api/ai/extract-json", json={"cleaned_text": rental_text})
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     rec = body["document_recommendation"]
     assert rec["detected_document_type"] == "Rental Agreement"
     assert rec["support_status"] == STATUS_UNSUPPORTED
@@ -161,7 +161,7 @@ def test_standalone_classify_endpoint_reuses_existing_provider(client):
         res = client.post("/api/ai/classify", json={"cleaned_text": "RENTAL AGREEMENT full text..."})
 
     assert res.status_code == 200
-    body = res.get_json()
+    body = res.json()
     assert body["document_recommendation"]["detected_document_type"] == "Rental Agreement"
     assert body["document_recommendation"]["support_status"] == STATUS_UNSUPPORTED
     assert body["document_recommendation"]["recommended_supported_document"] == NO_RECOMMENDATION

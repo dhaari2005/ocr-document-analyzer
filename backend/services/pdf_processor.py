@@ -210,13 +210,18 @@ def extract_pdf_pages(
                 digital_text = (page.get_text("text") or "").strip()
                 digital_readable = _readable_char_count(digital_text)
                 garbled = _looks_garbled_text(digital_text)
-                image_count, image_coverage = _page_image_coverage(page)
 
-                needs_ocr = (
-                    digital_readable < _MIN_DIGITAL_READABLE_CHARS
-                    or garbled
-                    or (image_count > 0 and image_coverage >= _IMAGE_AREA_MIXED_THRESHOLD and digital_readable < 600)
-                )
+                # Image metadata is only relevant for OCR decisions on sparse/garbled pages
+                if digital_readable >= 600 and not garbled:
+                    image_count, image_coverage = 0, 0.0
+                    needs_ocr = False
+                else:
+                    image_count, image_coverage = _page_image_coverage(page)
+                    needs_ocr = (
+                        digital_readable < _MIN_DIGITAL_READABLE_CHARS
+                        or garbled
+                        or (image_count > 0 and image_coverage >= _IMAGE_AREA_MIXED_THRESHOLD and digital_readable < 600)
+                    )
 
                 if not needs_ocr:
                     page_text = digital_text
@@ -330,22 +335,3 @@ def extract_pdf_pages(
 
 def readable_pages_count(pages: list[dict[str, Any]]) -> int:
     return sum(1 for p in pages if p.get("readable"))
-
-
-def split_pdf_bytes_for_pages(
-    pdf_bytes: bytes,
-    page_numbers: list[int],
-    password: str | None = None,
-) -> bytes:
-    """Create a standalone PDF byte buffer containing the specified 1-indexed pages."""
-    source_doc = _open_pdf(pdf_bytes, password=password)
-    target_doc = pymupdf.open()
-    try:
-        for pn in page_numbers:
-            idx = pn - 1
-            if 0 <= idx < source_doc.page_count:
-                target_doc.insert_pdf(source_doc, from_page=idx, to_page=idx)
-        return target_doc.tobytes(garbage=3, deflate=True)
-    finally:
-        target_doc.close()
-        source_doc.close()

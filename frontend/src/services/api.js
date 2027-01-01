@@ -1,5 +1,5 @@
 /**
- * API client for the Flask OCR Deed Processing backend.
+ * API client for the FastAPI OCR Deed Processing backend.
  * Backend internally generates and validates Gemini JSON, then converts it
  * into human-readable plain text before returning it to this UI.
  */
@@ -17,23 +17,14 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJson(url, options = {}) {
-  let response;
-  try {
-    response = await fetch(url, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...(options.headers || {}),
-      },
-      ...options,
-    });
-  } catch {
-    throw new ApiError(
-      'Unable to reach the Flask backend server. Make sure it is running on http://127.0.0.1:5000.',
-      { errorType: 'network_error' }
-    );
-  }
+const BACKEND_UNREACHABLE_MESSAGE =
+  'Unable to reach the FastAPI backend server. Make sure it is running on http://127.0.0.1:5000.';
 
+function networkError() {
+  return new ApiError(BACKEND_UNREACHABLE_MESSAGE, { errorType: 'network_error' });
+}
+
+async function parseResponse(response) {
   let data = null;
   const text = await response.text();
   if (text) {
@@ -56,6 +47,23 @@ async function requestJson(url, options = {}) {
   }
 
   return data;
+}
+
+async function requestJson(url, options = {}) {
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options.headers || {}),
+      },
+      ...options,
+    });
+  } catch {
+    throw networkError();
+  }
+
+  return parseResponse(response);
 }
 
 export function fetchHealth(baseUrl = '') {
@@ -118,46 +126,10 @@ async function requestMultipart(url, formData) {
       body: formData,
     });
   } catch {
-    throw new ApiError(
-      'Unable to reach the Flask backend server. Make sure it is running on http://127.0.0.1:5000.',
-      { errorType: 'network_error' }
-    );
+    throw networkError();
   }
 
-  let data = null;
-  const text = await response.text();
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      throw new ApiError(`Unexpected non-JSON server response (HTTP ${response.status}).`, {
-        status: response.status,
-        errorType: 'invalid_server_response',
-      });
-    }
-  }
-
-  if (!response.ok) {
-    throw new ApiError(data?.error || `Request failed with HTTP ${response.status}.`, {
-      status: response.status,
-      errorType: data?.error_type || 'api_error',
-      requiredEnv: Array.isArray(data?.required_env) ? data.required_env : [],
-    });
-  }
-
-  return data;
-}
-
-export function fetchUploadCapabilities(baseUrl = '') {
-  return requestJson(`${baseUrl}/api/upload/capabilities`);
-}
-
-export function extractPdfTextApi(file, { provider, password } = {}, baseUrl = '') {
-  const formData = new FormData();
-  formData.append('file', file);
-  if (provider) formData.append('provider', provider);
-  if (password) formData.append('password', password);
-  return requestMultipart(`${baseUrl}/api/pdf/extract-text`, formData);
+  return parseResponse(response);
 }
 
 export function inspectPdfApi(file, { provider, password } = {}, baseUrl = '') {
@@ -232,12 +204,6 @@ export function getLibraryFileUrl(docId, download = false, baseUrl = '') {
   }`;
 }
 
-export function getLibraryOriginalFileUrl(sha256, download = false, baseUrl = '') {
-  return `${baseUrl}/api/library/originals/${encodeURIComponent(sha256)}/file${
-    download ? '?download=1' : ''
-  }`;
-}
-
 /**
  * Exports the exact already-displayed processed document results into ONE PDF download.
  * Never sends raw OCR text or triggers new AI calls.
@@ -294,10 +260,7 @@ export async function exportResultsPdfApi(
       body: JSON.stringify({ filename, documents: sanitizedDocs }),
     });
   } catch {
-    throw new ApiError(
-      'Unable to reach the Flask backend server. Make sure it is running on http://127.0.0.1:5000.',
-      { errorType: 'network_error' }
-    );
+    throw networkError();
   }
 
   if (!response.ok) {

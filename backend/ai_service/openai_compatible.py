@@ -38,7 +38,7 @@ class OpenAICompatibleProvider(AIProvider):
         configured, message = self.is_configured()
         if not configured:
             raise AIProviderNotConfiguredError(
-                f"{message} Add your API credentials to backend/.env (or point OPENAI_BASE_URL to a local server like Ollama) and restart Flask.",
+                f"{message} Add your API credentials to backend/.env (or point OPENAI_BASE_URL to a local server like Ollama) and restart FastAPI.",
                 provider=self.name,
                 required_env=self.required_env,
             )
@@ -106,7 +106,7 @@ class OpenAICompatibleProvider(AIProvider):
         configured, message = self.is_configured()
         if not configured:
             raise AIProviderNotConfiguredError(
-                f"{message} Add your API credentials to backend/.env (or point OPENAI_BASE_URL to a local server like Ollama) and restart Flask.",
+                f"{message} Add your API credentials to backend/.env (or point OPENAI_BASE_URL to a local server like Ollama) and restart FastAPI.",
                 provider=self.name,
                 required_env=self.required_env,
             )

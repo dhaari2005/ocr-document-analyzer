@@ -25,6 +25,8 @@ DEFAULT_DATASET_PATH = Path(__file__).resolve().parent.parent / "data" / "unwant
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]")
 _SPACE_SEP_RE = re.compile(r"[\s\-–—_]+")
+_DEVANAGARI_SCRIPT_RE = re.compile(r"[\u0900-\u097F\uA8E0-\uA8FF]")
+_CACHE_LIMIT = 4096
 
 
 def normalize_for_matching(text: str) -> str:
@@ -35,6 +37,11 @@ def normalize_for_matching(text: str) -> str:
     cleaned = cleaned.lower()
     cleaned = _SPACE_SEP_RE.sub(" ", cleaned).strip()
     return cleaned
+
+
+def _phrase_literals(phrases: list[tuple[str, re.Pattern[str]]]) -> tuple[str, ...]:
+    """Return normalized phrase strings used as a fast prefilter before regex checks."""
+    return tuple({normalize_for_matching(phrase) for phrase, _ in phrases if phrase})
 
 
 def _compile_phrase_regex(phrase: str) -> re.Pattern[str]:
@@ -85,6 +92,39 @@ class KeywordDataset:
     protected_keywords: list[tuple[str, re.Pattern[str]]] = field(default_factory=list)
     protected_amount_contexts: list[tuple[str, re.Pattern[str]]] = field(default_factory=list)
 
+    _protected_legal_literals: tuple[str, ...] = field(init=False, repr=False, compare=False, default_factory=tuple)
+    _protected_amount_literals: tuple[str, ...] = field(init=False, repr=False, compare=False, default_factory=tuple)
+    _repeated_office_literals: tuple[str, ...] = field(init=False, repr=False, compare=False, default_factory=tuple)
+    _header_footer_literals: tuple[str, ...] = field(init=False, repr=False, compare=False, default_factory=tuple)
+    _header_footer_literals_no_dev: tuple[str, ...] = field(init=False, repr=False, compare=False, default_factory=tuple)
+    _transcription_literals: tuple[str, ...] = field(init=False, repr=False, compare=False, default_factory=tuple)
+    _transaction_literals: tuple[str, ...] = field(init=False, repr=False, compare=False, default_factory=tuple)
+    _legal_cache: dict[str, bool] = field(init=False, repr=False, compare=False, default_factory=dict)
+    _amount_cache: dict[str, bool] = field(init=False, repr=False, compare=False, default_factory=dict)
+    _office_cache: dict[str, bool] = field(init=False, repr=False, compare=False, default_factory=dict)
+    _match_cache: dict[str, tuple[str | None, str | None]] = field(init=False, repr=False, compare=False, default_factory=dict)
+    _match_cache_skip_dev: dict[str, tuple[str | None, str | None]] = field(init=False, repr=False, compare=False, default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self._protected_legal_literals = _phrase_literals(self.protected_keywords)
+        self._protected_amount_literals = _phrase_literals(self.protected_amount_contexts)
+        self._repeated_office_literals = _phrase_literals(self.repeated_office_phrases)
+        self._header_footer_literals = _phrase_literals(self.header_footer_phrases)
+        self._header_footer_literals_no_dev = tuple(
+            normalize_for_matching(phrase)
+            for phrase, _ in self.header_footer_phrases
+            if phrase and not _DEVANAGARI_SCRIPT_RE.search(phrase)
+        )
+        self._transcription_literals = _phrase_literals(self.transcription_notes)
+        self._transaction_literals = _phrase_literals(self.transaction_phrases)
+
+    @staticmethod
+    def _remember(cache: dict[str, Any], key: str, value: Any) -> Any:
+        if len(cache) >= _CACHE_LIMIT:
+            cache.clear()
+        cache[key] = value
+        return value
+
     def to_summary(self) -> dict[str, Any]:
         return {
             "version": self.version,
@@ -104,17 +144,48 @@ class KeywordDataset:
             },
         }
 
+    def _protected_legal_hit(self, line: str, norm: str) -> bool:
+        cached = self._legal_cache.get(line)
+        if cached is not None:
+            return cached
+        result = False
+        if any(literal in norm for literal in self._protected_legal_literals):
+            result = any(regex.search(line) for _, regex in self.protected_keywords)
+        return self._remember(self._legal_cache, line, result)
+
+    def _protected_amount_hit(self, line: str, norm: str) -> bool:
+        cached = self._amount_cache.get(line)
+        if cached is not None:
+            return cached
+        result = False
+        if any(literal in norm for literal in self._protected_amount_literals):
+            result = any(regex.search(line) for _, regex in self.protected_amount_contexts)
+        return self._remember(self._amount_cache, line, result)
+
     def has_protected_legal_content(self, line: str) -> bool:
         """Return True if the line contains any protected Tamil/English deed keyword."""
-        return any(regex.search(line) for _, regex in self.protected_keywords)
+        cached = self._legal_cache.get(line)
+        if cached is not None:
+            return cached
+        return self._protected_legal_hit(line, normalize_for_matching(line))
 
     def has_protected_amount_context(self, line: str) -> bool:
         """Return True if the line refers to a meaningful amount (sale amount, value, etc.)."""
-        return any(regex.search(line) for _, regex in self.protected_amount_contexts)
+        cached = self._amount_cache.get(line)
+        if cached is not None:
+            return cached
+        return self._protected_amount_hit(line, normalize_for_matching(line))
 
     def is_repeated_office_header(self, line: str) -> bool:
         """Return True if the line matches an office header phrase defined in the dataset."""
-        return any(regex.search(line) for _, regex in self.repeated_office_phrases)
+        cached = self._office_cache.get(line)
+        if cached is not None:
+            return cached
+        result = False
+        norm = normalize_for_matching(line)
+        if any(literal in norm for literal in self._repeated_office_literals):
+            result = any(regex.search(line) for _, regex in self.repeated_office_phrases)
+        return self._remember(self._office_cache, line, result)
 
     def match_line_rule(self, line: str, skip_devanagari: bool = False) -> tuple[str | None, str | None]:
         """Check if a line matches a dataset removal rule.
@@ -126,7 +197,14 @@ class KeywordDataset:
         stripped = line.strip()
         if not stripped:
             return None, None
+        cache = self._match_cache_skip_dev if skip_devanagari else self._match_cache
+        cached = cache.get(stripped)
+        if cached is not None:
+            return cached
+        result = self._match_line_rule_uncached(stripped, skip_devanagari)
+        return self._remember(cache, stripped, result)
 
+    def _match_line_rule_uncached(self, stripped: str, skip_devanagari: bool) -> tuple[str | None, str | None]:
         # Regex line patterns (page numbers, printed/downloaded metadata, unrelated Cost/Rate)
         for compiled in self.line_patterns:
             if compiled.regex.search(stripped):
@@ -140,32 +218,31 @@ class KeywordDataset:
                         continue
                 return self._bucket_for_pattern(compiled.name), compiled.name
 
+        norm = normalize_for_matching(stripped)
         # Never delete a whole sentence carrying protected legal information
-        has_legal = self.has_protected_legal_content(stripped)
-        has_amount = self.has_protected_amount_context(stripped)
-
-        if has_legal or has_amount:
+        if self._protected_legal_hit(stripped, norm) or self._protected_amount_hit(stripped, norm):
             return None, None
 
         # Check unwanted header/footer phrases
-        for phrase, regex in self.header_footer_phrases:
-            if skip_devanagari and re.search(r"[\u0900-\u097F\uA8E0-\uA8FF]", phrase):
-                continue
-            if regex.search(stripped):
-                # Safety: only remove as header/footer if the line isn't a long narrative legal sentence
-                if len(stripped) <= 160:
-                    return "headers_footers", phrase
+        if len(stripped) <= 160:
+            header_literals = self._header_footer_literals_no_dev if skip_devanagari else self._header_footer_literals
+            if any(literal in norm for literal in header_literals):
+                for phrase, regex in self.header_footer_phrases:
+                    if skip_devanagari and _DEVANAGARI_SCRIPT_RE.search(phrase):
+                        continue
+                    if regex.search(stripped):
+                        return "headers_footers", phrase
 
-        # Check unwanted transcription notes (scanner banners, OCR remarks)
-        for phrase, regex in self.transcription_notes:
-            if regex.search(stripped):
-                if len(stripped) <= 160:
-                    return "transcription_notes", phrase
+            # Check unwanted transcription notes (scanner banners, OCR remarks)
+            if any(literal in norm for literal in self._transcription_literals):
+                for phrase, regex in self.transcription_notes:
+                    if regex.search(stripped):
+                        return "transcription_notes", phrase
 
         # Check unwanted transaction notes / unrelated charge remarks
-        for phrase, regex in self.transaction_phrases:
-            if regex.search(stripped):
-                if len(stripped) <= 180:
+        if len(stripped) <= 180 and any(literal in norm for literal in self._transaction_literals):
+            for phrase, regex in self.transaction_phrases:
+                if regex.search(stripped):
                     return "transaction_notes", phrase
 
         return None, None
@@ -180,7 +257,7 @@ class KeywordDataset:
 
         # 1. Exact inline removable phrases from JSON dataset
         for phrase, regex in self.inline_removable_phrases:
-            if skip_devanagari and re.search(r"[\u0900-\u097F\uA8E0-\uA8FF]", phrase):
+            if skip_devanagari and _DEVANAGARI_SCRIPT_RE.search(phrase):
                 continue
             if regex.search(current):
                 matches.append(("dataset_keywords", phrase))

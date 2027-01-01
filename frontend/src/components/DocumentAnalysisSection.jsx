@@ -219,7 +219,7 @@ export default function DocumentAnalysisSection({
               <div className="alert-title">Credentials Required for {activeProvider.name}</div>
               <div>
                 {activeProvider.status} Configure credentials in <code>backend/.env</code> and
-                restart Flask.
+                restart FastAPI.
               </div>
               {Array.isArray(activeProvider.required_env) &&
                 activeProvider.required_env.length > 0 && (

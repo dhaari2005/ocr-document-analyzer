@@ -56,9 +56,16 @@ def _parse_origins(value: str | None) -> list[str]:
 
 @dataclass
 class Config:
-    flask_host: str = field(default_factory=lambda: os.getenv("FLASK_HOST", "127.0.0.1"))
-    flask_port: int = field(default_factory=lambda: _parse_int(os.getenv("FLASK_PORT"), 5000))
-    flask_debug: bool = field(default_factory=lambda: _parse_bool(os.getenv("FLASK_DEBUG"), True))
+    api_host: str = field(default_factory=lambda: os.getenv("API_HOST") or os.getenv("FLASK_HOST", "127.0.0.1"))
+    api_port: int = field(
+        default_factory=lambda: _parse_int(os.getenv("API_PORT") or os.getenv("FLASK_PORT"), 5000)
+    )
+    api_reload: bool = field(
+        default_factory=lambda: _parse_bool(
+            os.getenv("API_RELOAD") if os.getenv("API_RELOAD") is not None else os.getenv("FLASK_DEBUG"),
+            True,
+        )
+    )
     cors_origins: list[str] = field(default_factory=lambda: _parse_origins(os.getenv("CORS_ORIGINS")))
     max_input_chars: int = field(default_factory=lambda: _parse_int(os.getenv("MAX_INPUT_CHARS"), 500_000))
 

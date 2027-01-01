@@ -63,7 +63,7 @@ class CustomAPIProvider(AIProvider):
         configured, message = self.is_configured()
         if not configured:
             raise AIProviderNotConfiguredError(
-                f"{message} Set AI_API_URL (and AI_API_KEY if required) in backend/.env and restart Flask.",
+                f"{message} Set AI_API_URL (and AI_API_KEY if required) in backend/.env and restart FastAPI.",
                 provider=self.name,
                 required_env=self.required_env,
             )

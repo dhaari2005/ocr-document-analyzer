@@ -123,6 +123,3 @@ Witness 1: Mr. Suresh Babu, R/o Kilpauk, Chennai
 Witness 2: Mrs. Revathi Sekar, R/o Mogappair, Chennai
 छायाप्रति केवल संदर्भ हेतु
 --------------------------------------------------------`;
-
-// Default alias
-export const SAMPLE_OCR_DEED = SAMPLE_SALE_DEED;

@@ -14,6 +14,7 @@ import io
 import logging
 import re
 import shutil
+from functools import lru_cache
 from typing import Any
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -23,11 +24,6 @@ from ai_service.base import AIProviderError, AIProviderNotConfiguredError
 logger = logging.getLogger("ocr_pipeline.ocr_engine")
 
 SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png"})
-SUPPORTED_IMAGE_MIMES: dict[str, str] = {
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-}
 MAX_IMAGE_DIMENSION = 2400
 _MIN_READABLE_CHARS = 10
 _ALNUM_OR_INDIC_RE = re.compile(r"[A-Za-z0-9\u0B80-\u0BFF\u0900-\u097F]")
@@ -51,6 +47,7 @@ class OCRUnavailableError(RuntimeError):
         self.status_code = status_code
 
 
+@lru_cache(maxsize=1)
 def is_local_tesseract_available() -> tuple[bool, str]:
     """Check whether pytesseract and the native Tesseract binary are usable."""
     try:
@@ -69,6 +66,7 @@ def is_local_tesseract_available() -> tuple[bool, str]:
         return False, f"Tesseract executable check failed: {exc}"
 
 
+@lru_cache(maxsize=1)
 def _detect_tesseract_languages() -> str:
     """Use eng+tam when Tamil traineddata is present, otherwise eng."""
     try:

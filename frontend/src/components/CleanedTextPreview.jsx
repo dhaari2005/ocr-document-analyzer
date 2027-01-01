@@ -212,7 +212,7 @@ export default function CleanedTextPreview({
                   <div className="alert-title">Credentials Required for {activeProvider.name}</div>
                   <div>
                     {activeProvider.status} Configure the variable(s) below in{' '}
-                    <code>backend/.env</code>, restart Flask, and click{' '}
+                    <code>backend/.env</code>, restart FastAPI, and click{' '}
                     <strong>Refresh Status</strong>:
                   </div>
                   {Array.isArray(activeProvider.required_env) &&
