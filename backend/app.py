@@ -33,6 +33,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from ai_service import get_provider, list_providers
 from ai_service.base import AIProviderError, AIProviderNotConfiguredError
 from config import Config, config as default_config
+from services.case_pipeline import CaseInputError, process_case_documents
+from services.case_store import SQLiteCaseRepository
 from services.doc_library import (
     delete_library_document,
     get_library_document,
@@ -106,6 +108,25 @@ def _attachment_headers(filename: str) -> dict[str, str]:
         }
 
 
+def _content_disposition(filename: str, *, as_attachment: bool = True) -> str:
+    disposition = "attachment" if as_attachment else "inline"
+    try:
+        filename.encode("ascii")
+        return f'{disposition}; filename="{filename}"'
+    except UnicodeEncodeError:
+        ascii_fallback = filename.encode("ascii", "ignore").decode("ascii") or "download.json"
+        return (
+            f"{disposition}; filename=\"{ascii_fallback}\"; "
+            f"filename*=UTF-8''{quote(filename)}"
+        )
+
+
+def _download_stem(raw: Any, fallback: str) -> str:
+    text = str(raw or "").strip()
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_.") else "-" for ch in text).strip("-._")
+    return cleaned[:80] or fallback
+
+
 def create_app(cfg: Config | None = None) -> FastAPI:
     active_cfg = cfg or default_config
     max_mb = max(5, int(getattr(active_cfg, "max_upload_mb", 50) or 50))
@@ -113,6 +134,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     app = FastAPI(title="OCR Deed Processing API", version="1.0.0")
     app.state.cfg = active_cfg
+    repository = SQLiteCaseRepository(active_cfg.case_db_path)
 
     origins = [origin for origin in (getattr(active_cfg, "cors_origins", None) or []) if origin]
     if origins:
@@ -279,6 +301,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 "multi_document_pdf": True,
                 "image_ocr": True,
                 "doc_library": True,
+                "case_pipeline": True,
             },
             "default_provider": active_cfg.ai_provider,
             "any_ai_configured": any(p["configured"] for p in providers),
@@ -798,6 +821,181 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         if not deleted:
             return _json_error("Document not found in Doc Library.", 404)
         return {"deleted": True, "id": doc_id}
+
+    # ------------------------------------------------------------------
+    # CASE PIPELINE: raw OCR text files -> clean -> summarize -> AI JSON
+    # ------------------------------------------------------------------
+    @app.post("/api/cases/process")
+    async def case_process_endpoint(request: Request) -> Any:
+        form, form_err = await _read_form(request)
+        if form_err:
+            return form_err
+
+        uploads: list[Any] = []
+        for key, value in form.multi_items():
+            if key not in {"files", "file", "documents"}:
+                continue
+            if getattr(value, "filename", None) and callable(getattr(value, "read", None)):
+                uploads.append(value)
+
+        if not uploads:
+            return _json_error("Please select at least one .txt file to process.", 400)
+
+        max_files = max(1, int(getattr(active_cfg, "max_case_files", 50) or 50))
+        if len(uploads) > max_files:
+            return _json_error(
+                f"Too many files were selected. Please upload up to {max_files} files at a time.",
+                413,
+            )
+
+        raw_documents: list[dict[str, Any]] = []
+        for idx, upload in enumerate(uploads, start=1):
+            filename = _safe_filename(upload.filename, f"document-{idx}.txt")
+            ext = os.path.splitext(filename)[1].lower()
+            if ext not in {".txt", ".text"}:
+                return _json_error(
+                    "Only plain text (.txt) files can be processed. Please check the selected files.",
+                    400,
+                    error_type="invalid_file_type",
+                )
+            content = await _read_upload(upload)
+            if len(content) > max_bytes:
+                return _json_error(f"Request payload is too large (max {max_mb} MB).", 413)
+            raw_documents.append({"filename": filename, "content": content})
+
+        case_name = _form_str(form, "case_name")
+        reference = _form_str(form, "reference")
+        requested_provider = _form_str(form, "provider") or None
+
+        try:
+            provider = await run_in_threadpool(
+                partial(get_provider, requested_provider, cfg=active_cfg)
+            )
+            case = await run_in_threadpool(
+                partial(
+                    process_case_documents,
+                    raw_documents,
+                    provider=provider,
+                    repository=repository,
+                    cfg=active_cfg,
+                    case_name=case_name,
+                    reference=reference,
+                )
+            )
+            return {"case": case}
+        except CaseInputError as exc:
+            return _json_error(str(exc), exc.status_code, error_type="invalid_input")
+        except AIProviderNotConfiguredError:
+            logger.info("Case processing requested but document analysis is not configured")
+            return _json_error(
+                "Document analysis is not available right now. Please try again later.",
+                503,
+                error_type="service_unavailable",
+            )
+        except AIProviderError as exc:
+            logger.warning("AI provider unavailable for case processing: %s", exc)
+            return _json_error(
+                "Document analysis is not available right now. Please try again later.",
+                503 if exc.status_code >= 500 else 400,
+                error_type="service_unavailable" if exc.status_code >= 500 else "invalid_request",
+            )
+        except Exception:
+            logger.exception("Unexpected error processing case documents")
+            return _json_error("The case could not be processed. Please try again.", 500)
+
+    @app.get("/api/cases")
+    def cases_list_endpoint(
+        search: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Any:
+        try:
+            return repository.list_cases(search=search, limit=limit, offset=offset)
+        except Exception:
+            logger.exception("Failed to list cases")
+            return _json_error("Unable to load saved cases right now.", 500)
+
+    @app.get("/api/cases/{case_id}")
+    def case_detail_endpoint(case_id: str) -> Any:
+        try:
+            case = repository.get_case(case_id)
+        except Exception:
+            logger.exception("Failed to load case")
+            return _json_error("Unable to load this case right now.", 500)
+        if not case:
+            return _json_error("Case not found.", 404)
+        return {"case": case}
+
+    @app.delete("/api/cases/{case_id}")
+    def case_delete_endpoint(case_id: str) -> Any:
+        try:
+            deleted = repository.delete_case(case_id)
+        except Exception:
+            logger.exception("Failed to delete case")
+            return _json_error("Unable to delete this case right now.", 500)
+        if not deleted:
+            return _json_error("Case not found.", 404)
+        return {"deleted": True, "id": case_id}
+
+    @app.get("/api/cases/{case_id}/documents/{document_id}/json")
+    def case_document_json_endpoint(case_id: str, document_id: str, request: Request) -> Any:
+        try:
+            document = repository.get_document(case_id, document_id)
+        except Exception:
+            logger.exception("Failed to load case document JSON")
+            return _json_error("Unable to load the document JSON right now.", 500)
+        if not document:
+            return _json_error("Document not found in this case.", 404)
+        document_json = document.get("document_json")
+        if not isinstance(document_json, dict):
+            return _json_error("No JSON result is available for this document.", 404)
+        stem = _download_stem(Path(str(document.get("filename") or "document")).stem, "document")
+        filename = f"{stem}.json"
+        inline = request.query_params.get("inline") in {"1", "true", "yes"}
+        return Response(
+            content=json.dumps(document_json, ensure_ascii=False, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": _content_disposition(filename, as_attachment=not inline)},
+        )
+
+    @app.get("/api/cases/{case_id}/json")
+    def case_bundle_json_endpoint(case_id: str, request: Request) -> Any:
+        try:
+            case = repository.get_case(case_id)
+        except Exception:
+            logger.exception("Failed to load case bundle JSON")
+            return _json_error("Unable to load the case JSON right now.", 500)
+        if not case:
+            return _json_error("Case not found.", 404)
+        bundle = {
+            "case_id": case["id"],
+            "case_name": case["case_name"],
+            "reference": case.get("reference"),
+            "status": case["status"],
+            "document_count": case["document_count"],
+            "document_types": case["document_types"],
+            "created_at": case["created_at"],
+            "updated_at": case["updated_at"],
+            "documents": [
+                {
+                    "document_index": doc["document_index"],
+                    "filename": doc["filename"],
+                    "status": doc["status"],
+                    "document_type": doc["document_type"],
+                    "error": doc.get("error"),
+                    "document_json": doc.get("document_json"),
+                }
+                for doc in case.get("documents", [])
+            ],
+        }
+        stem = _download_stem(case.get("case_name"), case["id"])
+        filename = f"{stem}.json"
+        inline = request.query_params.get("inline") in {"1", "true", "yes"}
+        return Response(
+            content=json.dumps(bundle, ensure_ascii=False, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": _content_disposition(filename, as_attachment=not inline)},
+        )
 
     return app
 

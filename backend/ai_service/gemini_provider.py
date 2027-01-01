@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import logging
 import random
+import re
 import time
 from typing import Any
 
@@ -41,6 +42,17 @@ def _normalize_model_name(name: str | None) -> str:
     if raw.startswith("models/"):
         raw = raw[len("models/") :]
     return raw
+
+
+_FULL_ENDPOINT_RE = re.compile(
+    r"^(?P<prefix>.*?/models/)(?P<model>[^/:?#]+)"
+    r"(?P<suffix>:(?:generateContent|streamGenerateContent))(?P<query>\?.*)?$"
+)
+
+
+def _looks_like_full_endpoint(url: str) -> bool:
+    path = (url or "").split("?", 1)[0]
+    return path.endswith(":generateContent") or path.endswith(":streamGenerateContent")
 
 
 def _parse_retry_after_seconds(value: str | None) -> float | None:
@@ -181,9 +193,30 @@ class GeminiProvider(AIProvider):
 
     def __init__(self, cfg: Config):
         self.api_key = cfg.gemini_api_key
-        self.model = _normalize_model_name(cfg.gemini_model) or DEFAULT_GEMINI_MODEL
         self.base_url = cfg.gemini_base_url
         self.timeout = cfg.ai_request_timeout
+        self.auth_header = str(
+            getattr(cfg, "gemini_auth_header", "x-goog-api-key") or "x-goog-api-key"
+        ).strip()
+        self.auth_prefix = str(getattr(cfg, "gemini_auth_prefix", "") or "").strip()
+
+        self._endpoint_prefix: str | None = None
+        self._endpoint_suffix: str | None = None
+        self._embedded_model: str | None = None
+        self._is_static_endpoint = False
+        if "{model}" not in self.base_url:
+            full_match = _FULL_ENDPOINT_RE.match(self.base_url)
+            if full_match:
+                self._endpoint_prefix = full_match.group("prefix")
+                self._embedded_model = _normalize_model_name(full_match.group("model"))
+                self._endpoint_suffix = full_match.group("suffix") + (full_match.group("query") or "")
+            elif _looks_like_full_endpoint(self.base_url):
+                self._is_static_endpoint = True
+
+        configured_model = _normalize_model_name(cfg.gemini_model) or DEFAULT_GEMINI_MODEL
+        if self._embedded_model and configured_model == DEFAULT_GEMINI_MODEL:
+            configured_model = self._embedded_model
+        self.model = configured_model
 
         raw_fallbacks = getattr(cfg, "gemini_fallback_models", DEFAULT_GEMINI_FALLBACK_MODELS) or ()
         deduped_fallbacks: list[str] = []
@@ -208,6 +241,22 @@ class GeminiProvider(AIProvider):
     def _model_candidates(self) -> list[str]:
         return [self.model, *self.fallback_models]
 
+    def _build_request_url(self, model_name: str) -> str:
+        if "{model}" in self.base_url:
+            return self.base_url.replace("{model}", model_name)
+        if self._endpoint_prefix is not None and self._endpoint_suffix is not None:
+            return f"{self._endpoint_prefix}{model_name}{self._endpoint_suffix}"
+        if self._is_static_endpoint:
+            return self.base_url
+        return f"{self.base_url.rstrip('/')}/models/{model_name}:generateContent"
+
+    def _build_headers(self) -> dict[str, str]:
+        header_value = f"{self.auth_prefix} {self.api_key}" if self.auth_prefix else self.api_key
+        return {
+            "Content-Type": "application/json",
+            self.auth_header or "x-goog-api-key": header_value,
+        }
+
     def is_configured(self) -> tuple[bool, str]:
         if not self.api_key:
             return False, "Missing GEMINI_API_KEY in backend/.env."
@@ -228,10 +277,7 @@ class GeminiProvider(AIProvider):
                 required_env=self.required_env,
             )
 
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": self.api_key,
-        }
+        headers = self._build_headers()
 
         candidates = self._model_candidates()
         tried_models: list[str] = []
@@ -241,7 +287,7 @@ class GeminiProvider(AIProvider):
         for model_idx, model_name in enumerate(candidates):
             tried_models.append(model_name)
             has_next_model = model_idx < len(candidates) - 1
-            url = f"{self.base_url}/models/{model_name}:generateContent"
+            url = self._build_request_url(model_name)
 
             for retry_idx in range(self.max_retries + 1):
                 total_attempts += 1

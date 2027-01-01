@@ -55,8 +55,13 @@ def parse_ai_json_response(raw: Any) -> dict[str, Any]:
     Never fabricates data or returns mock fallbacks. Raises InvalidJSONResponseError
     if the response is empty, malformed, or not a JSON object.
     """
+    return _strip_forbidden_summary_keys(parse_json_object(raw))
+
+
+def parse_json_object(raw: Any) -> dict[str, Any]:
+    """Parse an AI model response into a JSON object without stripping any keys."""
     if isinstance(raw, dict):
-        return _strip_forbidden_summary_keys(raw)
+        return dict(raw)
 
     if not isinstance(raw, str):
         raise InvalidJSONResponseError(
@@ -95,7 +100,7 @@ def parse_ai_json_response(raw: Any) -> dict[str, Any]:
             raw_response=raw,
         )
 
-    return _strip_forbidden_summary_keys(parsed)
+    return parsed
 
 
 def _strip_forbidden_summary_keys(data: dict[str, Any]) -> dict[str, Any]:

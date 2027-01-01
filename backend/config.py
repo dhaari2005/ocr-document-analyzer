@@ -79,9 +79,19 @@ class Config:
         default_factory=lambda: (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
     )
     gemini_base_url: str = field(
-        default_factory=lambda: os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
+        default_factory=lambda: (
+            os.getenv("GEMINI_API_URL")
+            or os.getenv("GEMINI_BASE_URL")
+            or "https://generativelanguage.googleapis.com/v1beta"
+        )
         .strip()
         .rstrip("/")
+    )
+    gemini_auth_header: str = field(
+        default_factory=lambda: (os.getenv("GEMINI_AUTH_HEADER") or "x-goog-api-key").strip()
+    )
+    gemini_auth_prefix: str = field(
+        default_factory=lambda: os.getenv("GEMINI_AUTH_PREFIX", "").strip()
     )
     gemini_fallback_models: list[str] = field(
         default_factory=lambda: _parse_csv(
@@ -121,6 +131,26 @@ class Config:
         default_factory=lambda: os.getenv(
             "DOC_LIBRARY_DIR",
             str(Path(__file__).resolve().parent / "data" / "doc_library"),
+        ).strip()
+    )
+
+    # Case document pipeline settings (no-AI cleaning + block summary + AI JSON)
+    summary_target_ratio: float = field(
+        default_factory=lambda: min(1.0, max(0.1, _parse_float(os.getenv("SUMMARY_TARGET_RATIO"), 0.55)))
+    )
+    summary_max_chars: int = field(
+        default_factory=lambda: max(200, _parse_int(os.getenv("SUMMARY_MAX_CHARS"), 18000))
+    )
+    max_case_files: int = field(
+        default_factory=lambda: max(1, _parse_int(os.getenv("MAX_CASE_FILES"), 50))
+    )
+    max_case_total_chars: int = field(
+        default_factory=lambda: max(1, _parse_int(os.getenv("MAX_CASE_TOTAL_CHARS"), 5_000_000))
+    )
+    case_db_path: str = field(
+        default_factory=lambda: os.getenv(
+            "CASE_DB_PATH",
+            str(Path(__file__).resolve().parent / "data" / "cases.db"),
         ).strip()
     )
 

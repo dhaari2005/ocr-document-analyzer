@@ -9,6 +9,10 @@ __pycache__/
 backend/.env
 frontend/.env
 backend/data/doc_library/
+backend/data/cases.db*
+backend/data/*.db-journal
+backend/data/*.db-wal
+backend/data/*.db-shm
 .DS_Store
 # Environment variables and secrets
 .env
